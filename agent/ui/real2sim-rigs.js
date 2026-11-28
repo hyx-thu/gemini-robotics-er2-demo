@@ -5,10 +5,12 @@
  * NOTE: This module is an internal test-only feature (`dev` branch /
  * `gemini-robotic-er2-test`) and must be skipped when merging to `main` / stable.
  *
- * Provides three authentic CAD robot rigs compatible with `robot-twin.js`:
+ * Provides five authentic CAD robot rigs compatible with `robot-twin.js`:
  *   1. `unitree_r1` — Unitree R1-EDU (宇树 R1, 26-DOF Bipedal Humanoid + Dual 15-DOF 5-Finger Dex5 Hands)
- *   2. `rby1`       — Rainbow Robotics RB-Y1 (28-DOF Bimanual Wheeled Mobile Manipulator, MuJoCo Menagerie)
- *   3. `lg_cloid`   — LG CLOiD (36-DOF CES 2026 Home Humanoid + 60 FPS OLED Visor + Dual 5-Finger Hands)
+ *   2. `agibot_a3`  — AgiBot Expedition A3 Ultra (智元远征 A3, 31-DOF 1.73m Bipedal Humanoid + 32-Joint Official OmniHand CAD)
+ *   3. `rby1`       — Rainbow Robotics RB-Y1 (28-DOF Bimanual Wheeled Mobile Manipulator, MuJoCo Menagerie)
+ *   4. `lg_cloid`   — LG CLOiD (36-DOF CES 2026 Home Humanoid + 60 FPS OLED Visor + Dual 5-Finger Hands)
+ *   5. `mirokai`    — Enchanted Tools Mirokaï (28-DOF Omnidirectional Ballbot + Fox Visor + 4-Digit Hands)
  */
 
 function clamp(v, lo, hi) {
@@ -272,15 +274,27 @@ async function fetchMjcfBundle(THREE, url, expectedMagic, customMaterialsFn) {
   for (const [meshName, info] of Object.entries(meta.meshes)) {
     const geo = new THREE.BufferGeometry();
     const posArr = new Float32Array(buffer, binStart + info.posByteOffset, info.vertexCount * 3);
-    const normArr = new Float32Array(buffer, binStart + info.normByteOffset, info.vertexCount * 3);
-    const idxArr = new Uint32Array(buffer, binStart + info.idxByteOffset, info.indexCount);
     geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-    geo.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
+    if (info.normType === 'int8') {
+      const normArr = new Int8Array(buffer, binStart + info.normByteOffset, info.vertexCount * 3);
+      geo.setAttribute('normal', new THREE.BufferAttribute(normArr, 3, true));
+    } else {
+      const normArr = new Float32Array(buffer, binStart + info.normByteOffset, info.vertexCount * 3);
+      geo.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
+    }
     if (info.uvByteOffset !== undefined) {
       const uvArr = new Float32Array(buffer, binStart + info.uvByteOffset, info.vertexCount * 2);
       geo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
     }
+    const idxArr = info.idxType === 'uint16'
+      ? new Uint16Array(buffer, binStart + info.idxByteOffset, info.indexCount)
+      : new Uint32Array(buffer, binStart + info.idxByteOffset, info.indexCount);
     geo.setIndex(new THREE.BufferAttribute(idxArr, 1));
+    if (info.splitIdx !== undefined && info.splitIdx > 0 && info.splitIdx < info.indexCount) {
+      geo.clearGroups();
+      geo.addGroup(0, info.splitIdx, 0);
+      geo.addGroup(info.splitIdx, info.indexCount - info.splitIdx, 1);
+    }
     geometries[meshName] = geo;
   }
 
@@ -318,7 +332,10 @@ async function fetchMjcfBundle(THREE, url, expectedMagic, customMaterialsFn) {
     for (const g of nodeData.geoms || []) {
       const geo = geometries[g.mesh];
       if (!geo) continue;
-      const mat = materials[g.material] || defaultMat;
+      const primaryMat = materials[g.material] || defaultMat;
+      const mat = (g.secondaryMaterial && geo.groups && geo.groups.length > 1)
+        ? [primaryMat, materials[g.secondaryMaterial] || defaultMat]
+        : primaryMat;
       const mesh = new THREE.Mesh(geo, mat);
       mesh.position.set(...g.pos);
       mesh.quaternion.set(g.quat[1], g.quat[2], g.quat[3], g.quat[0]);
@@ -334,7 +351,7 @@ async function fetchMjcfBundle(THREE, url, expectedMagic, customMaterialsFn) {
   };
 
   const robotRoot = buildBodyNode(meta.tree);
-  return { meta, robotRoot, bodyNodes, jointNodes, flashMat };
+  return { meta, robotRoot, bodyNodes, jointNodes, geometries, flashMat };
 }
 
 function applyJointMapToHierarchy(THREE, jointNodes, jointValues) {
@@ -3085,9 +3102,997 @@ function buildMirokaiRig(THREE) {
   };
 }
 
+// ============================================================================
+// 5. AGIBOT EXPEDITION A3 ULTRA (智元远征 A3 · 31-DOF 1.73m + 32-Joint OmniHand)
+// ============================================================================
+function makeAgiBotOmniHand(THREE, side, geometries, pearlWhiteMat, darkGunmetalMat) {
+  const isLeft = side === 'left';
+  const s = isLeft ? 1.0 : -1.0;
+  const qHand = isLeft ? [0.5, -0.5, 0.5, -0.5] : [0.5, 0.5, 0.5, 0.5];
+  const qFlipZ = isLeft ? [0, 0, 0, 1] : null;
+  const dualMat = [pearlWhiteMat, darkGunmetalMat];
+
+  const root = new THREE.Group();
+  root.name = `omnihand_${side}`;
+
+  const addOmniMesh = (parentGroup, meshKey, forceDark = false) => {
+    const geom = geometries && geometries[meshKey];
+    if (!geom) return;
+    const mat = forceDark
+      ? darkGunmetalMat
+      : (geom.groups && geom.groups.length > 1 ? dualMat : pearlWhiteMat);
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.castShadow = true;
+    mesh.receiveShadow = false;
+    parentGroup.add(mesh);
+  };
+
+  const makeMjJoint = (parentGroup, posMj, quatMj, meshKey, meshQuatMj = null, forceDark = false) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(posMj[0], posMj[1], posMj[2]);
+    if (quatMj) {
+      pivot.quaternion.set(quatMj[1], quatMj[2], quatMj[3], quatMj[0]);
+    }
+    parentGroup.add(pivot);
+
+    const rot = new THREE.Group();
+    pivot.add(rot);
+    if (meshKey) {
+      if (meshQuatMj) {
+        const mWrap = new THREE.Group();
+        mWrap.quaternion.set(meshQuatMj[1], meshQuatMj[2], meshQuatMj[3], meshQuatMj[0]);
+        addOmniMesh(mWrap, meshKey, forceDark);
+        rot.add(mWrap);
+      } else {
+        addOmniMesh(rot, meshKey, forceDark);
+      }
+    }
+    return rot;
+  };
+
+  // 1. Official Palm Shell (l_palm.STL / r_palm.STL) in native wrist_yaw_Link MuJoCo Z-up frame
+  makeMjJoint(root, [0.048, 0.0, 0.0], qHand, isLeft ? 'omni_l_palm' : 'omni_r_palm');
+
+  // 2. Official 5-Joint Thumb Chain (roll -> abad -> mcp -> pip -> dip)
+  const thRoll = makeMjJoint(root, [0.094851, 0.0, 0.018529], qHand, isLeft ? 'omni_l_thumb_roll' : 'omni_r_thumb_roll', null, true);
+  const thAbad = makeMjJoint(thRoll, [0.020033, -0.004292 * s, 0.00075], null, 'omni_thumb_abad', qFlipZ, true);
+  const thMcp  = makeMjJoint(thAbad, [0.0, -0.0265 * s, -0.0058001], null, 'omni_thumb_mcp', qFlipZ, false);
+  const thPip  = makeMjJoint(thMcp,  [0.0, -0.036229 * s, 0.0026606], null, 'omni_thumb_pip', qFlipZ, false);
+  const thDip  = makeMjJoint(thPip,  [0.0, -0.026054 * s, -0.008672], null, 'omni_thumb_dip', qFlipZ, false);
+
+  // 3. Official 4-Finger Chains (Index, Middle, Ring, Pinky)
+  const idxAbad = makeMjJoint(root, [0.142423, 0.00069782 * s, 0.026958], qHand, 'omni_finger_abad', null, true);
+  const idxPip  = makeMjJoint(idxAbad, [0.001025, 0.0, 0.017575], null, 'omni_finger_pip', null, false);
+  const idxDip  = makeMjJoint(idxPip,  [-0.0014266, 0.0, 0.036], null, 'omni_finger_dip', null, false);
+
+  makeMjJoint(root, [0.144423, 0.0031978 * s, 0.0079501], qHand, 'omni_finger_abad', null, true);
+  const midPip  = makeMjJoint(root, [0.161998, 0.0021728 * s, 0.0079501], qHand, 'omni_finger_pip', null, false);
+  const midDip  = makeMjJoint(midPip,  [-0.0014266, 0.0, 0.036], null, 'omni_finger_dip', null, false);
+
+  const rngAbad = makeMjJoint(root, [0.142423, 0.0021978 * s, -0.01105], qHand, 'omni_finger_abad', null, true);
+  const rngPip  = makeMjJoint(rngAbad, [0.001025, 0.0, 0.017575], null, 'omni_finger_pip', null, false);
+  const rngDip  = makeMjJoint(rngPip,  [-0.0014266, 0.0, 0.036], null, 'omni_finger_dip', null, false);
+
+  const pnkAbad = makeMjJoint(root, [0.137423, 0.00069782 * s, -0.03005], qHand, 'omni_finger_abad', null, true);
+  const pnkPip  = makeMjJoint(pnkAbad, [0.001025, 0.0, 0.017575], null, 'omni_finger_pip', null, false);
+  const pnkDip  = makeMjJoint(pnkPip,  [-0.0014266, 0.0, 0.036], null, 'omni_finger_dip', null, false);
+
+  // Grasp anchor right between thumb opposition pad and index/middle cage
+  const gripAnchor = new THREE.Group();
+  gripAnchor.position.set(0.168, -0.026 * s, 0.012);
+  root.add(gripAnchor);
+
+  function setCloseAmount(close, mode = 'normal') {
+    const c = clamp(close, 0, 1);
+    let rThRoll, rThAbad, rThMcp, rIdxAbad, rIdxPip, rMidPip, rRngAbad, rRngPip, rPnkAbad, rPnkPip;
+    if (mode === 'open') {
+      rThRoll  = -s * 0.14;
+      rThAbad  =  s * 0.28;
+      rThMcp   = -s * 0.05;
+      rIdxAbad =  s * 0.08;
+      rIdxPip  = 0.06;
+      rMidPip  = 0.06;
+      rRngAbad = -s * 0.06;
+      rRngPip  = 0.08;
+      rPnkAbad = -s * 0.10;
+      rPnkPip  = 0.10;
+    } else if (mode === 'heart') {
+      rThRoll  = -s * 0.62;
+      rThAbad  =  s * 0.56;
+      rThMcp   = -s * 0.44;
+      rIdxAbad =  s * 0.04;
+      rIdxPip  = 0.68;
+      rMidPip  = 0.88;
+      rRngAbad = -s * 0.04;
+      rRngPip  = 0.96;
+      rPnkAbad = -s * 0.06;
+      rPnkPip  = 1.02;
+    } else {
+      // Official a3_ultra_t3d0.xml spherical-to-pinch opposing closure
+      rThRoll  = -s * (0.16 + 0.62 * c);
+      rThAbad  =  s * (0.32 + 0.22 * c);
+      rThMcp   = -s * (0.08 + 0.42 * c);
+      rIdxAbad =  s * (0.05 * (1 - 0.5 * c));
+      rIdxPip  = 0.12 + 0.68 * c;
+      rMidPip  = 0.14 + 0.72 * c;
+      rRngAbad = -s * (0.04 * (1 - 0.4 * c));
+      rRngPip  = 0.16 + 0.76 * c;
+      rPnkAbad = -s * (0.07 * (1 - 0.4 * c));
+      rPnkPip  = 0.18 + 0.80 * c;
+    }
+
+    // Apply exact official a3_ultra_t3d0.xml axes & tendon mimic ratios (1.33, 1.30, 1.097)
+    thRoll.rotation.x = rThRoll;
+    thAbad.rotation.z = rThAbad;
+    thMcp.rotation.x  = rThMcp;
+    thPip.rotation.x  = rThMcp * 1.33;
+    thDip.rotation.x  = rThMcp * 1.30;
+
+    idxAbad.rotation.x = rIdxAbad;
+    idxPip.rotation.y  = rIdxPip;
+    idxDip.rotation.y  = rIdxPip * 1.097;
+
+    midPip.rotation.y = rMidPip;
+    midDip.rotation.y = rMidPip * 1.097;
+
+    rngAbad.rotation.x = rRngAbad;
+    rngPip.rotation.y  = rRngPip;
+    rngDip.rotation.y  = rRngPip * 1.097;
+
+    pnkAbad.rotation.x = rPnkAbad;
+    pnkPip.rotation.y  = rPnkPip;
+    pnkDip.rotation.y  = rPnkPip * 1.097;
+  }
+
+  setCloseAmount(0.22, 'normal');
+  return { root, gripAnchor, setCloseAmount };
+}
+
+function buildAgiBotA3Rig(THREE) {
+  const group = new THREE.Group();
+  const mujocoRoot = new THREE.Group();
+  mujocoRoot.rotation.x = -Math.PI / 2; // MuJoCo Z-up -> Three.js Y-up
+  group.add(mujocoRoot);
+
+  const poseGroup = new THREE.Group();
+  mujocoRoot.add(poseGroup);
+
+  const gripPoint = new THREE.Group();
+  group.add(gripPoint);
+
+  const cone = makeVisionCone(THREE);
+  group.add(cone);
+
+  const flashMat = new THREE.MeshStandardMaterial({
+    color: 0xeaedf2,
+    roughness: 0.22,
+    metalness: 0.14,
+  });
+
+  // Exact FK-verified ground-contact pelvis heights for 1.73m AgiBot A3 Ultra
+  const STAND_H = 1.0634;
+  const SIT_H = 0.8179;
+
+  // On A3 Ultra, elbow = 0 points forearm 90 deg forward (+X); positive elbow lowers forearm,
+  // negative elbow flexes forearm upward toward chest/face.
+  const READY_JOINTS = {
+    left_hip_pitch_joint: -0.18,
+    left_hip_roll_joint: 0.0,
+    left_hip_yaw_joint: 0.0,
+    left_knee_joint: 0.36,
+    left_ankle_pitch_joint: -0.18,
+    left_ankle_roll_joint: 0.0,
+    right_hip_pitch_joint: -0.18,
+    right_hip_roll_joint: 0.0,
+    right_hip_yaw_joint: 0.0,
+    right_knee_joint: 0.36,
+    right_ankle_pitch_joint: -0.18,
+    right_ankle_roll_joint: 0.0,
+    waist_yaw_joint: 0.0,
+    waist_roll_joint: 0.0,
+    waist_pitch_joint: 0.04,
+    head_yaw_joint: 0.0,
+    ultra_head_pitch_joint: 0.04,
+    left_shoulder_pitch_joint: 0.16,
+    left_shoulder_roll_joint: 0.16,
+    left_shoulder_yaw_joint: -0.06,
+    left_elbow_joint: 0.72,
+    left_wrist_roll_joint: 0.0,
+    left_wrist_pitch_joint: 0.0,
+    left_wrist_yaw_joint: 0.0,
+    right_shoulder_pitch_joint: 0.16,
+    right_shoulder_roll_joint: -0.16,
+    right_shoulder_yaw_joint: 0.06,
+    right_elbow_joint: 0.72,
+    right_wrist_roll_joint: 0.0,
+    right_wrist_pitch_joint: 0.0,
+    right_wrist_yaw_joint: 0.0,
+  };
+
+  const SIT_JOINTS = {
+    ...READY_JOINTS,
+    left_hip_pitch_joint: -0.84,
+    left_knee_joint: 1.64,
+    left_ankle_pitch_joint: -0.80,
+    right_hip_pitch_joint: -0.84,
+    right_knee_joint: 1.64,
+    right_ankle_pitch_joint: -0.80,
+    waist_pitch_joint: 0.14,
+    left_shoulder_pitch_joint: -0.14,
+    left_elbow_joint: 0.25,
+    right_shoulder_pitch_joint: -0.14,
+    right_elbow_joint: 0.25,
+  };
+
+  const STOW = {
+    waist_yaw_joint: 0.0,
+    waist_roll_joint: 0.0,
+    waist_pitch_joint: 0.04,
+    left_shoulder_pitch_joint: 0.16,
+    left_shoulder_roll_joint: 0.16,
+    left_shoulder_yaw_joint: -0.06,
+    left_elbow_joint: 0.72,
+    left_wrist_roll_joint: 0.0,
+    left_wrist_pitch_joint: 0.0,
+    left_wrist_yaw_joint: 0.0,
+    right_shoulder_pitch_joint: 0.16,
+    right_shoulder_roll_joint: -0.16,
+    right_shoulder_yaw_joint: 0.06,
+    right_elbow_joint: 0.72,
+    right_wrist_roll_joint: 0.0,
+    right_wrist_pitch_joint: 0.0,
+    right_wrist_yaw_joint: 0.0,
+  };
+
+  const defaults = {
+    h: STAND_H,
+    pitch: 0,
+    roll: 0,
+    hy: 0,
+    hp: 0.04,
+    grip: 0.25,
+    handMode: 0, // 0=normal, 1=open, 2=heart
+    visorMode: 0, // 0=3x3 white, 1=speaking pulse, 2=heart pink, 3=detect cyan scan
+    ...READY_JOINTS,
+  };
+
+  let loaded = false;
+  let loadingPromise = null;
+  let bodyNodes = {};
+  let jointNodes = {};
+  let robotRoot = null;
+  let hands = { left: null, right: null };
+  let activeArm = 'right';
+  let latestCur = { ...defaults };
+
+  // Dynamic 3x3 LED Dot-Matrix Visor Canvas (iconic AgiBot A3 Ultra facial display)
+  const visorCan = document.createElement('canvas');
+  visorCan.width = 256;
+  visorCan.height = 256;
+  const visorCtx = visorCan.getContext('2d');
+  const visorTex = new THREE.CanvasTexture(visorCan);
+  visorTex.anisotropy = 4;
+  let lastVisorKey = '';
+
+  function renderA3Visor(t, mode, speechEnv) {
+    const blinkCycle = t % 4.6;
+    const isBlink = mode === 0 && blinkCycle > 4.44 && blinkCycle < 4.56;
+    const scanRow = mode === 3 ? Math.floor((t * 4.5) % 3) : -1;
+    const pulseStep = mode === 1 ? Math.round(clamp(speechEnv, 0, 1) * 6) : 0;
+    const key = `${mode}|${isBlink ? 1 : 0}|${scanRow}|${pulseStep}`;
+    if (key === lastVisorKey) return;
+    lastVisorKey = key;
+
+    const ctx = visorCtx;
+    ctx.clearRect(0, 0, 256, 256);
+
+    const glow = ctx.createRadialGradient(128, 128, 6, 128, 128, 74);
+    if (mode === 2) {
+      glow.addColorStop(0.0, 'rgba(253, 164, 175, 0.42)');
+      glow.addColorStop(0.55, 'rgba(244, 114, 182, 0.14)');
+    } else if (mode === 3) {
+      glow.addColorStop(0.0, 'rgba(56, 189, 248, 0.44)');
+      glow.addColorStop(0.55, 'rgba(14, 165, 233, 0.16)');
+    } else {
+      glow.addColorStop(0.0, 'rgba(224, 242, 254, 0.36)');
+      glow.addColorStop(0.55, 'rgba(186, 230, 253, 0.12)');
+    }
+    glow.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, 256, 256);
+
+    const cell = 30;
+    const gap = 9;
+    const total = cell * 3 + gap * 2;
+    const x0 = (256 - total) * 0.5;
+    const y0 = (256 - total) * 0.5;
+    const env = pulseStep / 6;
+
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        let alpha = 1.0;
+        let fill = '#ffffff';
+        let shadow = '#bae6fd';
+        if (isBlink && (r === 0 || r === 2)) {
+          alpha = 0.22;
+        } else if (mode === 1) {
+          const isCenter = r === 1 && c === 1;
+          const isCross = r === 1 || c === 1;
+          alpha = isCenter ? 1.0 : isCross ? 0.72 + 0.28 * env : 0.45 + 0.55 * env;
+        } else if (mode === 2) {
+          // Heart accent on 3x3 grid (bottom corners dimmed)
+          const off = (r === 0 && c === 1) || (r === 2 && (c === 0 || c === 2));
+          alpha = off ? 0.18 : 1.0;
+          fill = off ? '#ffffff' : '#ffe4e6';
+          shadow = '#fb7185';
+        } else if (mode === 3) {
+          const active = r === scanRow;
+          alpha = active ? 1.0 : 0.36;
+          fill = active ? '#e0f2fe' : '#ffffff';
+          shadow = '#38bdf8';
+        }
+        const px = x0 + c * (cell + gap);
+        const py = y0 + r * (cell + gap);
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = fill;
+        ctx.shadowColor = shadow;
+        ctx.shadowBlur = 12;
+        ctx.beginPath();
+        if (typeof ctx.roundRect === 'function') {
+          ctx.roundRect(px, py, cell, cell, 4);
+        } else {
+          ctx.rect(px, py, cell, cell);
+        }
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+    visorTex.needsUpdate = true;
+  }
+
+  function attachA3CustomDetails() {
+    const headBody = bodyNodes.ultra_head_pitch_Link;
+    const neckBody = bodyNodes.head_yaw_Link;
+    const torsoBody = bodyNodes.torso_Link;
+
+    // 1. Iconic 3x3 Glowing LED Matrix Facial Display + Vision Cone on ultra_head_pitch_Link
+    if (headBody) {
+      renderA3Visor(0, 0, 0);
+      const threeHead = new THREE.Group();
+      threeHead.rotation.x = Math.PI / 2; // Map Three.js Y-up offsets -> MuJoCo Z-up link
+      const visorGeom = new THREE.CylinderGeometry(
+        0.0730, 0.0730, 0.062, 32, 1, true, Math.PI * 0.5 - 0.42, 0.84
+      );
+      const visorMat = new THREE.MeshBasicMaterial({
+        map: visorTex,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.FrontSide,
+      });
+      const visorMesh = new THREE.Mesh(visorGeom, visorMat);
+      visorMesh.position.set(0.0468, 0.032, 0.0);
+      threeHead.add(visorMesh);
+      headBody.add(threeHead);
+
+      cone.position.set(0.118, 0.0, 0.032);
+      headBody.add(cone);
+    }
+
+    // 2. Neck Mid-360 LiDAR subtle cyan-green status dot under chin
+    if (neckBody) {
+      const threeNeck = new THREE.Group();
+      threeNeck.rotation.x = Math.PI / 2;
+      const dotMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(0.004, 0.004, 0.012),
+        new THREE.MeshBasicMaterial({ color: 0x34d399 })
+      );
+      dotMesh.position.set(0.050, 0.146, 0.0);
+      threeNeck.add(dotMesh);
+      neckBody.add(threeNeck);
+    }
+
+    // 3. Chest Glowing White Collar Light Bar + Brushed AGIBOT Wordmark + Recessed RGB-D Camera Bar + Rear Battery LEDs
+    if (torsoBody) {
+      const threeTorso = new THREE.Group();
+      threeTorso.rotation.x = Math.PI / 2;
+      torsoBody.add(threeTorso);
+
+      // Glowing horizontal collar LED bar tucked into upper sternum notch
+      const collarGrp = new THREE.Group();
+      collarGrp.position.set(0.1462, 0.304, 0.0);
+      collarGrp.rotation.z = 0.24;
+      collarGrp.add(new THREE.Mesh(
+        new THREE.BoxGeometry(0.0028, 0.0048, 0.046),
+        new THREE.MeshBasicMaterial({ color: 0xf8fafc })
+      ));
+      threeTorso.add(collarGrp);
+
+      // Sleek geometric AGIBOT chest wordmark right above recessed Chest RGB-D Camera slot
+      const logoCan = document.createElement('canvas');
+      logoCan.width = 512;
+      logoCan.height = 128;
+      const lCtx = logoCan.getContext('2d');
+      lCtx.clearRect(0, 0, 512, 128);
+      lCtx.fillStyle = '#3d4654';
+      lCtx.font = '700 58px "Inter", "Helvetica Neue", Arial, sans-serif';
+      lCtx.textAlign = 'center';
+      lCtx.textBaseline = 'middle';
+      const letters = ['A', 'G', 'I', 'B', 'O', 'T'];
+      const spacing = 64;
+      const startX = 256 - ((letters.length - 1) * spacing) * 0.5;
+      letters.forEach((ch, idx) => lCtx.fillText(ch, startX + idx * spacing, 64));
+      const logoTex = new THREE.CanvasTexture(logoCan);
+      logoTex.anisotropy = 4;
+
+      const logoGrp = new THREE.Group();
+      logoGrp.position.set(0.1566, 0.260, 0.0);
+      logoGrp.rotation.z = 0.22;
+      const logoPlane = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.092, 0.023),
+        new THREE.MeshBasicMaterial({
+          map: logoTex,
+          transparent: true,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+        })
+      );
+      logoPlane.rotation.y = Math.PI * 0.5;
+      logoGrp.add(logoPlane);
+      threeTorso.add(logoGrp);
+
+      // Recessed Chest RGB-D Camera Slit right below AGIBOT wordmark
+      const camCan = document.createElement('canvas');
+      camCan.width = 512;
+      camCan.height = 96;
+      const cCtx = camCan.getContext('2d');
+      cCtx.clearRect(0, 0, 512, 96);
+      cCtx.fillStyle = '#0c0f15';
+      cCtx.beginPath();
+      if (typeof cCtx.roundRect === 'function') {
+        cCtx.roundRect(14, 18, 484, 60, 30);
+      } else {
+        cCtx.rect(14, 18, 484, 60);
+      }
+      cCtx.fill();
+      cCtx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+      cCtx.lineWidth = 3;
+      cCtx.stroke();
+      for (const lx of [150, 256, 362]) {
+        const lg = cCtx.createRadialGradient(lx, 48, 2, lx, 48, 15);
+        lg.addColorStop(0.0, lx === 256 ? '#38bdf8' : '#1e293b');
+        lg.addColorStop(0.45, '#0f172a');
+        lg.addColorStop(1.0, '#05070b');
+        cCtx.fillStyle = lg;
+        cCtx.beginPath();
+        cCtx.arc(lx, 48, lx === 256 ? 9 : 14, 0, Math.PI * 2);
+        cCtx.fill();
+      }
+      const camTex = new THREE.CanvasTexture(camCan);
+      camTex.anisotropy = 4;
+      const camGrp = new THREE.Group();
+      camGrp.position.set(0.1618, 0.220, 0.0);
+      camGrp.rotation.z = 0.03;
+      const camPlane = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.104, 0.019),
+        new THREE.MeshBasicMaterial({
+          map: camTex,
+          transparent: true,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -3,
+        })
+      );
+      camPlane.rotation.y = Math.PI * 0.5;
+      camGrp.add(camPlane);
+      threeTorso.add(camGrp);
+
+      // Rear dual hot-swap battery pack glowing white status indicator strips
+      const batLedMat = new THREE.MeshBasicMaterial({ color: 0xf1f5f9 });
+      for (const [bx, by] of [[-0.0912, 0.278], [-0.0894, 0.178]]) {
+        const bLed = new THREE.Mesh(new THREE.BoxGeometry(0.0026, 0.0036, 0.014), batLedMat);
+        bLed.position.set(bx, by, 0.0);
+        threeTorso.add(bLed);
+      }
+    }
+  }
+
+  function ensureLoaded() {
+    if (loadingPromise) return loadingPromise;
+    loadingPromise = fetchMjcfBundle(
+      THREE,
+      '/static/agibot_a3_assets.bin?v=1',
+      'AGA3',
+      (T) => {
+        const materials = {
+          pearl_white: flashMat,
+          carbon_black: new T.MeshStandardMaterial({
+            color: 0x181c24,
+            roughness: 0.38,
+            metalness: 0.44,
+          }),
+          head_gloss_black: new T.MeshStandardMaterial({
+            color: 0x0b0e14,
+            roughness: 0.08,
+            metalness: 0.36,
+          }),
+          optic_glass: new T.MeshStandardMaterial({
+            color: 0x0f1722,
+            roughness: 0.06,
+            metalness: 0.65,
+          }),
+          lidar_glass: new T.MeshStandardMaterial({
+            color: 0x12262e,
+            roughness: 0.08,
+            metalness: 0.55,
+          }),
+          dark_sole: new T.MeshStandardMaterial({
+            color: 0x14171d,
+            roughness: 0.68,
+            metalness: 0.08,
+          }),
+          omni_dark: new T.MeshStandardMaterial({
+            color: 0x222730,
+            roughness: 0.38,
+            metalness: 0.42,
+            side: T.DoubleSide,
+          }),
+        };
+        return { materials, defaultMat: flashMat, flashMat };
+      }
+    ).then((res) => {
+      robotRoot = res.robotRoot;
+      bodyNodes = res.bodyNodes;
+      jointNodes = res.jointNodes;
+      poseGroup.add(robotRoot);
+
+      // Build & attach Dual 16-Joint (32-Joint Total) Official AgiBot OmniHand CAD Rigs
+      const omniPearlMat = new THREE.MeshStandardMaterial({
+        color: 0xe9edf2,
+        roughness: 0.24,
+        metalness: 0.16,
+        side: THREE.DoubleSide,
+      });
+      const omniDarkMat = new THREE.MeshStandardMaterial({
+        color: 0x222730,
+        roughness: 0.38,
+        metalness: 0.42,
+        side: THREE.DoubleSide,
+      });
+      if (bodyNodes.left_wrist_yaw_Link) {
+        hands.left = makeAgiBotOmniHand(THREE, 'left', res.geometries, omniPearlMat, omniDarkMat);
+        bodyNodes.left_wrist_yaw_Link.add(hands.left.root);
+      }
+      if (bodyNodes.right_wrist_yaw_Link) {
+        hands.right = makeAgiBotOmniHand(THREE, 'right', res.geometries, omniPearlMat, omniDarkMat);
+        bodyNodes.right_wrist_yaw_Link.add(hands.right.root);
+        hands.right.gripAnchor.add(gripPoint);
+        gripPoint.position.set(0, 0, 0);
+      }
+
+      attachA3CustomDetails();
+      loaded = true;
+      update({ cur: latestCur, t: 0, dt: 0.016, k: 1, walkAmt: 0, gaitPhase: 0, gait: null });
+      window.dispatchEvent(new CustomEvent('robot-twin:rig-loaded', { detail: { name: 'agibot_a3' } }));
+    }).catch((err) => {
+      console.error('[Real2Sim] Failed to load AgiBot A3 Ultra bundle:', err);
+    });
+    return loadingPromise;
+  }
+
+  function getPalmPosMj(arm, jointState, pelvisZ = STAND_H, pelvisPitch = 0.0) {
+    if (!loaded) {
+      return new THREE.Vector3(0.46, arm === 'left' ? 0.20 : -0.20, 0.96);
+    }
+    applyJointMapToHierarchy(THREE, jointNodes, jointState);
+    robotRoot.position.set(0, 0, pelvisZ);
+    robotRoot.rotation.set(0, pelvisPitch, 0);
+    mujocoRoot.updateMatrixWorld(true);
+    const wristNode = bodyNodes[arm === 'left' ? 'left_wrist_yaw_Link' : 'right_wrist_yaw_Link'];
+    if (!wristNode) return new THREE.Vector3(0.46, arm === 'left' ? 0.20 : -0.20, 0.96);
+    const s = arm === 'left' ? 1 : -1;
+    const tipLocal = new THREE.Vector3(0.168, -0.026 * s, 0.012);
+    tipLocal.applyMatrix4(wristNode.matrixWorld);
+    mujocoRoot.worldToLocal(tipLocal);
+    return tipLocal;
+  }
+
+  function preparePick(tx, ty, tz) {
+    activeArm = tz < -0.04 ? 'left' : 'right';
+    const hand = hands[activeArm];
+    if (hand && hand.gripAnchor) {
+      hand.gripAnchor.add(gripPoint);
+      gripPoint.position.set(0, 0, 0);
+    }
+  }
+
+  function solveIkForTarget(tx, ty, tz) {
+    // Convert Three.js world (tx, ty, tz) -> MuJoCo Z-up (x_mj = tx, y_mj = -tz, z_mj = ty)
+    const targetMj = new THREE.Vector3(tx, -tz, ty);
+    const arm = activeArm || (tz < -0.04 ? 'left' : 'right');
+    const pfx = arm === 'left' ? 'left' : 'right';
+
+    if (!loaded) {
+      return {
+        waist_pitch_joint: 0.14,
+        [`${pfx}_shoulder_pitch_joint`]: -0.62,
+        [`${pfx}_shoulder_roll_joint`]: arm === 'left' ? 0.24 : -0.24,
+        [`${pfx}_shoulder_yaw_joint`]: 0.0,
+        [`${pfx}_elbow_joint`]: 0.12,
+        [`${pfx}_wrist_pitch_joint`]: 0.10,
+      };
+    }
+
+    const workJoints = { ...READY_JOINTS, ...latestCur, waist_pitch_joint: 0.12 };
+    const jNames = [
+      'waist_yaw_joint',
+      'waist_pitch_joint',
+      `${pfx}_shoulder_pitch_joint`,
+      `${pfx}_shoulder_roll_joint`,
+      `${pfx}_shoulder_yaw_joint`,
+      `${pfx}_elbow_joint`,
+      `${pfx}_wrist_pitch_joint`,
+    ];
+    const eps = 1e-3;
+    const lam = 0.065;
+
+    for (let iter = 0; iter < 18; iter++) {
+      const curPos = getPalmPosMj(arm, workJoints, STAND_H, 0.0);
+      const err = new THREE.Vector3().subVectors(targetMj, curPos);
+      if (err.length() < 0.004) break;
+      if (err.length() > 0.09) err.setLength(0.09);
+
+      const J = [];
+      for (const jn of jNames) {
+        const orig = workJoints[jn] ?? 0;
+        workJoints[jn] = orig + eps;
+        const pPlus = getPalmPosMj(arm, workJoints, STAND_H, 0.0);
+        workJoints[jn] = orig;
+        J.push([
+          (pPlus.x - curPos.x) / eps,
+          (pPlus.y - curPos.y) / eps,
+          (pPlus.z - curPos.z) / eps,
+        ]);
+      }
+
+      const A = [
+        [lam * lam, 0, 0],
+        [0, lam * lam, 0],
+        [0, 0, lam * lam],
+      ];
+      for (let j = 0; j < jNames.length; j++) {
+        for (let r = 0; r < 3; r++) {
+          for (let c = 0; c < 3; c++) A[r][c] += J[j][r] * J[j][c];
+        }
+      }
+      const y = solve3x3(A, [err.x, err.y, err.z]);
+      for (let j = 0; j < jNames.length; j++) {
+        const jn = jNames[j];
+        const jInfo = jointNodes[jn];
+        const dq = J[j][0] * y[0] + J[j][1] * y[1] + J[j][2] * y[2];
+        let lo = jInfo ? jInfo.range[0] : -2.0;
+        let hi = jInfo ? jInfo.range[1] : 2.0;
+        if (jn === 'waist_yaw_joint') { lo = -0.50; hi = 0.50; }
+        if (jn === 'waist_pitch_joint') { lo = -0.04; hi = 0.26; }
+        if (jn.endsWith('_elbow_joint')) { lo = -0.86; hi = 1.35; }
+        if (jn.endsWith('_wrist_pitch_joint')) { lo = -0.75; hi = 0.75; }
+        workJoints[jn] = clamp((workJoints[jn] ?? 0) + dq, lo, hi);
+      }
+    }
+
+    const out = { pitch: 0.0, handMode: 0, visorMode: 0 };
+    for (const jn of jNames) out[jn] = workJoints[jn];
+    return out;
+  }
+
+  function readyPose() {
+    return {
+      pitch: 0,
+      handMode: 0,
+      visorMode: 0,
+      waist_yaw_joint: 0.0,
+      waist_roll_joint: 0.0,
+      waist_pitch_joint: 0.12,
+      left_shoulder_pitch_joint: -0.18,
+      left_shoulder_roll_joint: 0.24,
+      left_shoulder_yaw_joint: -0.12,
+      left_elbow_joint: 0.18,
+      left_wrist_roll_joint: -0.08,
+      left_wrist_pitch_joint: 0.0,
+      left_wrist_yaw_joint: 0.0,
+      right_shoulder_pitch_joint: -0.18,
+      right_shoulder_roll_joint: -0.24,
+      right_shoulder_yaw_joint: 0.12,
+      right_elbow_joint: 0.18,
+      right_wrist_roll_joint: 0.08,
+      right_wrist_pitch_joint: 0.0,
+      right_wrist_yaw_joint: 0.0,
+    };
+  }
+
+  function carryPose() {
+    const pfx = activeArm === 'left' ? 'left' : 'right';
+    const sgn = activeArm === 'left' ? 1 : -1;
+    return {
+      ...readyPose(),
+      [`${pfx}_shoulder_pitch_joint`]: -0.42,
+      [`${pfx}_shoulder_roll_joint`]: sgn * 0.22,
+      [`${pfx}_shoulder_yaw_joint`]: -sgn * 0.14,
+      [`${pfx}_elbow_joint`]: -0.18,
+      [`${pfx}_wrist_pitch_joint`]: -0.08,
+    };
+  }
+
+  function update({ cur, t, walkAmt, gaitPhase, gait, talk }) {
+    latestCur = cur;
+    if (!loaded || !robotRoot) {
+      ensureLoaded();
+      return;
+    }
+
+    const stepL = Math.sin(gaitPhase) * walkAmt;
+    const stepR = Math.sin(gaitPhase + Math.PI) * walkAmt;
+    const liftL = Math.max(0, stepL) * walkAmt;
+    const liftR = Math.max(0, stepR) * walkAmt;
+    const breathe = Math.sin(t * 1.8) * 0.010 * (1 - walkAmt);
+
+    const frameJoints = { ...cur };
+    frameJoints.left_hip_pitch_joint = (cur.left_hip_pitch_joint ?? -0.18) - stepL * 0.34 - liftL * 0.20;
+    frameJoints.left_knee_joint = (cur.left_knee_joint ?? 0.36) + liftL * 0.58;
+    frameJoints.left_ankle_pitch_joint = (cur.left_ankle_pitch_joint ?? -0.18) - liftL * 0.30 + stepL * 0.10;
+
+    frameJoints.right_hip_pitch_joint = (cur.right_hip_pitch_joint ?? -0.18) - stepR * 0.34 - liftR * 0.20;
+    frameJoints.right_knee_joint = (cur.right_knee_joint ?? 0.36) + liftR * 0.58;
+    frameJoints.right_ankle_pitch_joint = (cur.right_ankle_pitch_joint ?? -0.18) - liftR * 0.30 + stepR * 0.10;
+
+    // Natural counter-swing of 7-DOF arms during bipedal walking
+    frameJoints.left_shoulder_pitch_joint = (cur.left_shoulder_pitch_joint ?? 0.16) + stepR * 0.26 + breathe;
+    frameJoints.right_shoulder_pitch_joint = (cur.right_shoulder_pitch_joint ?? 0.16) + stepL * 0.26 + breathe;
+
+    frameJoints.head_yaw_joint = cur.hy ?? 0;
+    frameJoints.ultra_head_pitch_joint = clamp(-(cur.hp ?? 0) * 0.65 + 0.04, -0.42, 0.25);
+
+    // Co-speech head, waist & phrase-level 7-DOF Center-Center gesture overlay
+    const tb = (talk && talk.blend > 0.001 && (walkAmt || 0) < 0.05) ? talk.blend : 0;
+    const te = tb ? talk.env : 0;
+    const ta = tb * ((talk && talk.armScale) ?? 1);
+    let rOpen = 0.14, lOpen = 0.14;
+    if (tb > 0 && talk.R && talk.L) {
+      const gR = talk.R, gL = talk.L;
+      rOpen = gR.open;
+      lOpen = gL.open;
+      frameJoints.head_yaw_joint += talk.headYaw;
+      frameJoints.ultra_head_pitch_joint = clamp(
+        frameJoints.ultra_head_pitch_joint - talk.headPitch, -0.42, 0.25
+      );
+      frameJoints.waist_yaw_joint = (frameJoints.waist_yaw_joint ?? 0) + talk.torsoYaw;
+      frameJoints.waist_roll_joint = (frameJoints.waist_roll_joint ?? 0) + talk.torsoRoll;
+      frameJoints.waist_pitch_joint = (frameJoints.waist_pitch_joint ?? 0.04) + talk.torsoLean * 0.65;
+      if (ta > 0) {
+        // A3 Ultra MJCF convention:
+        // right_shoulder_yaw_joint > 0 & left_shoulder_yaw_joint < 0 bring bent forearms inward;
+        // elbow < 0 bends forearm upward toward Center-Center solar-plexus box.
+        const lSp = 0.12 - 0.88 * gL.lift;
+        const lSr = 0.16 + 0.48 * gL.abd;
+        const lSy = -0.06 - 0.52 * gL.inward;
+        const lEl = 0.68 - 1.24 * gL.flex;
+        const lWr = -0.52 * gL.supinate;
+        const lWp = -0.10 + 0.24 * gL.wristPitch;
+
+        const rSp = 0.12 - 0.88 * gR.lift;
+        const rSr = -0.16 - 0.48 * gR.abd;
+        const rSy = 0.06 + 0.52 * gR.inward;
+        const rEl = 0.68 - 1.24 * gR.flex;
+        const rWr = 0.52 * gR.supinate;
+        const rWp = -0.10 + 0.24 * gR.wristPitch;
+
+        frameJoints.left_shoulder_pitch_joint = lerp(frameJoints.left_shoulder_pitch_joint, lSp, ta);
+        frameJoints.left_shoulder_roll_joint = lerp(frameJoints.left_shoulder_roll_joint ?? 0.16, lSr, ta);
+        frameJoints.left_shoulder_yaw_joint = lerp(frameJoints.left_shoulder_yaw_joint ?? -0.06, lSy, ta);
+        frameJoints.left_elbow_joint = lerp(frameJoints.left_elbow_joint ?? 0.72, lEl, ta);
+        frameJoints.left_wrist_roll_joint = lerp(frameJoints.left_wrist_roll_joint ?? 0, lWr, ta);
+        frameJoints.left_wrist_pitch_joint = lerp(frameJoints.left_wrist_pitch_joint ?? 0, lWp, ta);
+
+        frameJoints.right_shoulder_pitch_joint = lerp(frameJoints.right_shoulder_pitch_joint, rSp, ta);
+        frameJoints.right_shoulder_roll_joint = lerp(frameJoints.right_shoulder_roll_joint ?? -0.16, rSr, ta);
+        frameJoints.right_shoulder_yaw_joint = lerp(frameJoints.right_shoulder_yaw_joint ?? 0.06, rSy, ta);
+        frameJoints.right_elbow_joint = lerp(frameJoints.right_elbow_joint ?? 0.72, rEl, ta);
+        frameJoints.right_wrist_roll_joint = lerp(frameJoints.right_wrist_roll_joint ?? 0, rWr, ta);
+        frameJoints.right_wrist_pitch_joint = lerp(frameJoints.right_wrist_pitch_joint ?? 0, rWp, ta);
+      }
+    }
+
+    applyJointMapToHierarchy(THREE, jointNodes, frameJoints);
+
+    const bounce = Math.abs(Math.sin(gaitPhase)) * 0.026 * walkAmt;
+    const sway = Math.cos(gaitPhase) * 0.020 * walkAmt;
+    robotRoot.position.set(0, sway, (cur.h ?? STAND_H) + bounce);
+    robotRoot.rotation.set(
+      (cur.roll ?? 0) + Math.cos(gaitPhase) * 0.025 * walkAmt,
+      (cur.pitch ?? 0) + (gait ? clamp(gait.vx * 0.07, -0.07, 0.09) : 0),
+      0
+    );
+
+    // Update 3x3 LED Dot-Matrix Visor (respects explicit visorMode or speaking pulse)
+    const vMode = Math.round(cur.visorMode ?? 0) || (tb > 0.2 ? 1 : 0);
+    renderA3Visor(t, vMode, te);
+
+    // Update Dual 16-Joint Official AgiBot OmniHands (`cur.grip`: 1 = open, 0.25 = closed grasp)
+    const rawClose = clamp(1 - (cur.grip ?? 0.25), 0, 1);
+    const closeL = ta > 0 ? lerp(rawClose, clamp(0.58 - 0.48 * lOpen, 0.08, 0.62), ta) : rawClose;
+    const closeR = ta > 0 ? lerp(rawClose, clamp(0.58 - 0.48 * rOpen, 0.08, 0.62), ta) : rawClose;
+    const modeL = cur.handMode === 2 ? 'heart' : (cur.handMode === 1 || (ta > 0.25 && lOpen > 0.42)) ? 'open' : 'normal';
+    const modeR = cur.handMode === 2 ? 'heart' : (cur.handMode === 1 || (ta > 0.25 && rOpen > 0.42)) ? 'open' : 'normal';
+    if (hands.left) hands.left.setCloseAmount(closeL, modeL);
+    if (hands.right) hands.right.setCloseAmount(closeR, modeR);
+  }
+
+  return {
+    name: 'agibot_a3',
+    icon: '🤖',
+    label: 'AgiBot A3 Ultra (智元远征 A3)',
+    spec: 'Official CAD · 31-DOF 1.73m Humanoid + 32-Joint OmniHand',
+    group,
+    gripPoint,
+    cone,
+    flashMat,
+    STAND_H,
+    SIT_H,
+    STOW,
+    approachH: 0.18,
+    graspH: 0.055,
+    ensureLoaded,
+    preparePick,
+    ik: solveIkForTarget,
+    ready: readyPose,
+    carry: carryPose,
+    table: { x: 0.54, top: 0.88, half: { x: 0.22, z: 0.38 } },
+    homeCam: new THREE.Vector3(2.02, 1.44, 1.84),
+    homeTarget: new THREE.Vector3(0.08, 0.88, 0),
+    defaults,
+    standEnter: (tgt) => {
+      Object.assign(tgt, READY_JOINTS, { h: STAND_H, pitch: 0, roll: 0, handMode: 0, visorMode: 0 });
+    },
+    isUp: (tgt) => (tgt.h ?? STAND_H) > STAND_H + 0.02,
+    downEnter: (tgt) => {
+      Object.assign(tgt, READY_JOINTS, { h: STAND_H, pitch: 0, roll: 0, handMode: 0, visorMode: 0 });
+    },
+    sitEnter: (tgt) => {
+      Object.assign(tgt, SIT_JOINTS, { h: SIT_H, pitch: 0.06, roll: 0, handMode: 0, visorMode: 0 });
+    },
+    look: (tgt, dir, ang) => {
+      if (dir === 'left') tgt.hy = clamp((tgt.hy ?? 0) + ang, -1.0, 1.0);
+      else if (dir === 'right') tgt.hy = clamp((tgt.hy ?? 0) - ang, -1.0, 1.0);
+      else if (dir === 'up') tgt.hp = clamp((tgt.hp ?? 0) + ang, -0.45, 0.55);
+      else if (dir === 'down') tgt.hp = clamp((tgt.hp ?? 0) - ang, -0.45, 0.55);
+      else { tgt.hy = 0; tgt.hp = 0.04; }
+    },
+    detectEnter: (tgt, setArm) => {
+      tgt.hp = -0.34;
+      tgt.hy = 0;
+      tgt.visorMode = 3;
+      setArm(readyPose());
+    },
+    gestures: {
+      high_wave: (tgt, setArm, ctx) => [
+        [0.45, () => {
+          tgt.handMode = 1;
+          tgt.visorMode = 1;
+          setArm({
+            waist_yaw_joint: -0.08,
+            right_shoulder_pitch_joint: -1.16,
+            right_shoulder_roll_joint: -0.92,
+            right_shoulder_yaw_joint: -0.22,
+            right_elbow_joint: -0.62,
+            right_wrist_roll_joint: 0.20,
+          });
+        }],
+        ...[0, 1, 2, 3, 4].map((i) => [0.26, () => {
+          const s = i % 2 ? 1 : -1;
+          tgt.right_shoulder_roll_joint = -0.92 + s * 0.22;
+          tgt.right_shoulder_yaw_joint = -0.22 + s * 0.16;
+          tgt.right_wrist_roll_joint = 0.20 + s * 0.35;
+          tgt.hy = s * 0.10;
+        }]),
+        [0.65, () => {
+          tgt.hy = 0;
+          tgt.handMode = 0;
+          tgt.visorMode = 0;
+          ctx.restoreArm();
+          ctx.restorePosture();
+        }],
+      ],
+      shake_hand: (tgt, setArm, ctx) => [
+        [0.5, () => {
+          tgt.handMode = 1;
+          tgt.visorMode = 1;
+          setArm({
+            waist_pitch_joint: 0.14,
+            waist_yaw_joint: -0.12,
+            right_shoulder_pitch_joint: -0.78,
+            right_shoulder_roll_joint: -0.10,
+            right_shoulder_yaw_joint: 0.14,
+            right_elbow_joint: 0.06,
+            right_wrist_roll_joint: -0.12,
+          });
+        }],
+        ...[0, 1, 2, 3, 4].map((i) => [0.26, () => {
+          const s = i % 2 ? 1 : -1;
+          tgt.right_shoulder_pitch_joint = -0.78 - s * 0.12;
+          tgt.right_elbow_joint = 0.06 + s * 0.14;
+        }]),
+        [0.65, () => {
+          tgt.handMode = 0;
+          tgt.visorMode = 0;
+          ctx.restoreArm();
+          ctx.restorePosture();
+        }],
+      ],
+      heart: (tgt, setArm, ctx) => [
+        [0.55, () => {
+          tgt.handMode = 2;
+          tgt.visorMode = 2;
+          setArm({
+            left_shoulder_pitch_joint: -1.16,
+            left_shoulder_roll_joint: 0.48,
+            left_shoulder_yaw_joint: -0.78,
+            left_elbow_joint: -0.68,
+            left_wrist_roll_joint: -0.45,
+            right_shoulder_pitch_joint: -1.16,
+            right_shoulder_roll_joint: -0.48,
+            right_shoulder_yaw_joint: 0.78,
+            right_elbow_joint: -0.68,
+            right_wrist_roll_joint: 0.45,
+          });
+        }],
+        [1.2, () => { tgt.waist_roll_joint = 0.08; }],
+        [0.65, () => {
+          tgt.waist_roll_joint = 0;
+          tgt.handMode = 0;
+          tgt.visorMode = 0;
+          ctx.restoreArm();
+          ctx.restorePosture();
+        }],
+      ],
+      clap: (tgt, setArm, ctx) => [
+        [0.4, () => {
+          tgt.handMode = 1;
+          tgt.visorMode = 1;
+          setArm({
+            left_shoulder_pitch_joint: -0.80,
+            left_shoulder_roll_joint: 0.22,
+            left_shoulder_yaw_joint: -0.56,
+            left_elbow_joint: -0.44,
+            left_wrist_roll_joint: -0.22,
+            right_shoulder_pitch_joint: -0.80,
+            right_shoulder_roll_joint: -0.22,
+            right_shoulder_yaw_joint: 0.56,
+            right_elbow_joint: -0.44,
+            right_wrist_roll_joint: 0.22,
+          });
+        }],
+        ...[0, 1, 2, 3, 4, 5].map((i) => [0.22, () => {
+          const open = i % 2 === 0 ? 0.34 : 0.07;
+          tgt.left_shoulder_roll_joint = open;
+          tgt.right_shoulder_roll_joint = -open;
+        }]),
+        [0.6, () => {
+          tgt.handMode = 0;
+          tgt.visorMode = 0;
+          ctx.restoreArm();
+          ctx.restorePosture();
+        }],
+      ],
+    },
+    update,
+  };
+}
+
 export function buildReal2SimRigs(THREE) {
   return {
     unitree_r1: buildUnitreeR1Rig(THREE),
+    agibot_a3: buildAgiBotA3Rig(THREE),
     rby1: buildRby1Rig(THREE),
     lg_cloid: buildLgCloidRig(THREE),
     mirokai: buildMirokaiRig(THREE),
