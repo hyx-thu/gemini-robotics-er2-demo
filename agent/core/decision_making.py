@@ -239,6 +239,13 @@ class DecisionMaking:
     # already producing (e.g. its answer to the user's speech).
     self.model_generating = asyncio.Event()
     self.last_model_output_time: float = 0.0
+    # Extended-thinking (Thinker-Talker) Live models emit an intermediate
+    # ``turnComplete`` with ``interactionStatus == "IN_PROGRESS"`` right after
+    # the Talker finishes a short holding utterance while the background
+    # Thinker is still executing tools. Hold heartbeats until ``IDLE`` arrives
+    # so clientContent never aborts an active Thinker delegation.
+    self.interaction_in_progress = asyncio.Event()
+    self.interaction_in_progress_since: float = 0.0
     # The currently active non-blocking TTS background task, if any.
     # Used to cancel in-flight TTS when the user interrupts the model.
     self._active_tts_task: asyncio.Task | None = None
@@ -440,6 +447,18 @@ class DecisionMaking:
     self.model_generating.clear()
     return metrics
 
+  def _update_interaction_status(self, status: object) -> str:
+    """Track Thinker-Talker interactionStatus (IN_PROGRESS vs IDLE)."""
+    norm = str(status or "").strip().upper()
+    if norm == "IN_PROGRESS":
+      if not self.interaction_in_progress.is_set():
+        self.interaction_in_progress_since = time.monotonic()
+      self.interaction_in_progress.set()
+    elif norm == "IDLE":
+      self.interaction_in_progress.clear()
+      self.interaction_in_progress_since = 0.0
+    return norm
+
   # ---- Main event handler -------------------------------------------------
 
   async def _handle(self, event: event_bus.Event) -> None:
@@ -449,6 +468,8 @@ class DecisionMaking:
     """
     response = event.data
     self._mark_turn_start()
+    if "interactionStatus" in response:
+      self._update_interaction_status(response.get("interactionStatus"))
 
     # --- Token usage (arrives together with turnComplete; ingest first so
     # the TELEMETRY event emitted on turn completion includes it) ---
@@ -528,6 +549,11 @@ class DecisionMaking:
 
   async def _handle_server_content(self, server_content: dict) -> None:
     """Route server content to appropriate events."""
+    interaction_status = ""
+    if "interactionStatus" in server_content:
+      interaction_status = self._update_interaction_status(
+          server_content.get("interactionStatus")
+      )
 
     # Handle model turn (audio/text parts)
     if "modelTurn" in server_content:
@@ -652,7 +678,10 @@ class DecisionMaking:
     if server_content.get("turnComplete"):
       tool_names = list(self._current_turn_tool_names)
       self._current_turn_tool_names = []  # Reset for next turn
-      interaction_status = str(server_content.get("interactionStatus", "") or "")
+      if not interaction_status:
+        interaction_status = self._update_interaction_status(
+            server_content.get("interactionStatus")
+        )
       # Only *action* tools count: a turn that merely acknowledged the
       # heartbeat is an idle turn, and the heartbeat scheduler must keep
       # driving the loop at its configured interval afterwards.
@@ -660,7 +689,10 @@ class DecisionMaking:
           name not in event_bus.IDLE_TOOL_NAMES for name in tool_names
       )
       logging.info(
-          'Turn complete (had_tool_call=%s, tools=%s)', had_tool_call, tool_names
+          'Turn complete (had_tool_call=%s, tools=%s, interaction_status=%s)',
+          had_tool_call,
+          tool_names,
+          interaction_status or "n/a",
       )
 
       turn_metrics = self._reset_timing()

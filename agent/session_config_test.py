@@ -148,7 +148,10 @@ class ModelCapabilityTest(unittest.TestCase):
       with self.subTest(model=model):
         setup = asyncio.run(setup_for(model))
         decls = setup["tools"][0]["functionDeclarations"]
-        self.assertTrue(all("behavior" not in d for d in decls))
+        if "extended-thinking" in model:
+          self.assertTrue(all(d.get("behavior") == "NON_BLOCKING" for d in decls))
+        else:
+          self.assertTrue(all("behavior" not in d for d in decls))
         self.assertEqual(["drive", "ack"], [d["name"] for d in decls])
         self.assertEqual({}, setup["inputAudioTranscription"])
         self.assertEqual({}, setup["outputAudioTranscription"])
@@ -412,7 +415,8 @@ class ModelCapabilityTest(unittest.TestCase):
     # 1. index.html defaults the event-driven checkbox to checked and disables
     #    Update Instructions until loadAgentConfig() populates the form.
     index_path = os.path.join(os.path.dirname(__file__), "ui", "index.html")
-    html = open(index_path, encoding="utf-8").read()
+    with open(index_path, encoding="utf-8") as f:
+      html = f.read()
     self.assertIn(
         'id="config-use-event-driven-heartbeat" checked', html
     )
@@ -420,13 +424,128 @@ class ModelCapabilityTest(unittest.TestCase):
         'id="update-prompt-btn" class="btn btn-primary" disabled', html
     )
     # 2. session_manager legacy heartbeat branch guards against idle-skip and
-    #    active native-audio generation / user speech.
+    #    active native-audio generation / user speech / thinker in progress.
     sm_path = os.path.join(os.path.dirname(__file__), "session_manager.py")
-    sm_src = open(sm_path, encoding="utf-8").read()
+    with open(sm_path, encoding="utf-8") as f:
+      sm_src = f.read()
     legacy_part = sm_src.split("# Legacy fixed-interval heartbeat", 1)[1]
     self.assertIn("self.heartbeat_only_when_task_active", legacy_part)
     self.assertIn("self.decision_making.model_generating.is_set()", legacy_part)
+    self.assertIn("self.decision_making.interaction_in_progress.is_set()", legacy_part)
     self.assertIn("self.decision_making.user_speaking.is_set()", legacy_part)
+
+  def test_extended_thinking_setup_and_action_intent_guards(self):
+    import asyncio
+    from agent import agent as agent_lib
+    import session_manager
+    from tool import grounding_tools
+
+    # 1. Ordinary Q&A / info queries containing "本"/"收"/"放"/"取" must NOT
+    #    be classified as physical manipulation commands.
+    for non_action in (
+        "查一下我的定位, 本人查得到吗?",
+        "今天什么天气?",
+        "我要抽血去哪里?",
+        "放射科在哪里？",
+        "哪里收费？",
+        "附近有什么好吃的餐厅？",
+        "药房几点开门？",
+    ):
+      self.assertFalse(
+          session_manager._is_action_request_text(non_action),  # pylint: disable=protected-access
+          non_action,
+      )
+
+    # Real tabletop manipulation requests still classify as action requests.
+    for action in (
+        "帮我把桌上的手机拿起来",
+        "我怎么把这个笔放到笔记本上呢？",
+        "Pick up the blue pen",
+        "把眼镜取下来",
+    ):
+      self.assertTrue(
+          session_manager._is_action_request_text(action),  # pylint: disable=protected-access
+          action,
+      )
+
+    # 2. Polite concierge replies ("您可以去二楼抽血") and extended-thinking
+    #    holding fillers ("好的，我来看一下") must NOT trigger strict arm-refusal
+    #    fallback nudges when no manipulation request is pending.
+    for benign_reply in (
+        "您可以去二楼抽血窗口办理。",
+        "好的，我来看一下您当前的位置和今天的天气。",
+        "Let me look that up for you.",
+    ):
+      self.assertFalse(
+          session_manager._is_unfulfilled_action_reply(  # pylint: disable=protected-access
+              benign_reply, strict_only=True
+          ),
+          benign_reply,
+      )
+    self.assertTrue(
+        session_manager._is_unfulfilled_action_reply(  # pylint: disable=protected-access
+            "抱歉，我没有实体机械臂。", strict_only=True
+        )
+    )
+
+    # 3. Extended-thinking setup sends explicit behavior=NON_BLOCKING on all
+    #    function declarations, while non-extended 3.8-live strips behavior.
+    class FakeStream:
+      def __init__(self):
+        self.sent = []
+
+      def Send(self, d):
+        self.sent.append(d)
+
+    sample_tools = [
+        {"functionDeclarations": [grounding_tools.get_current_location_tool()]}
+    ]
+
+    async def build_setup(model):
+      sm = session_manager.SessionManager.__new__(session_manager.SessionManager)
+      sm.model = model
+      sm.tools = sample_tools
+      sm.supports_blocking_tools = False
+      sm.thinking_level = "low" if "extended-thinking" in model else "none"
+      sm.system_instruction = "si"
+      sm.developer_instruction = "di"
+      sm.response_modality = "AUDIO"
+      sm.voice_name = "Puck"
+      sm.affective_dialog = True
+      sm.stream = FakeStream()
+      sm._setup_complete = asyncio.Event()  # pylint: disable=protected-access
+      await sm._send_setup()  # pylint: disable=protected-access
+      return sm.stream.sent[0]["setup"]
+
+    ext_setup = asyncio.run(build_setup("models/gemini-3.8-live-extended-thinking"))
+    ext_decl = ext_setup["tools"][0]["functionDeclarations"][0]
+    self.assertEqual("NON_BLOCKING", ext_decl["behavior"])
+
+    plain_setup = asyncio.run(build_setup("models/gemini-3.8-live"))
+    plain_decl = plain_setup["tools"][0]["functionDeclarations"][0]
+    self.assertNotIn("behavior", plain_decl)
+
+    # 4. Extended-thinking audio addendum guides Talker fillers + Thinker handoff.
+    ext_addendum = agent_lib.extended_thinking_audio_addendum()
+    self.assertIn("get_current_location", ext_addendum)
+    self.assertIn("needs_device_location", ext_addendum)
+    self.assertIn("holding phrase", ext_addendum.lower())
+
+    # 5. google_search resolution classifier flags missing-city answers cleanly
+    #    without silently injecting GPS into google_search.
+    resolved, needs_loc = grounding_tools.classify_google_search_resolution(
+        "今天的天气具体取决于您所在的城市。请您告诉我您所在的地区或城市。",
+        [],
+    )
+    self.assertFalse(resolved)
+    self.assertTrue(needs_loc)
+
+    resolved_ok, needs_loc_ok = grounding_tools.classify_google_search_resolution(
+        "上海今天多云，15到22度。",
+        [{"title": "Weather", "uri": "https://example.com"}],
+    )
+    self.assertTrue(resolved_ok)
+    self.assertFalse(needs_loc_ok)
 
 
 

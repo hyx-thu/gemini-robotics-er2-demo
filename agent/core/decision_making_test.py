@@ -229,6 +229,40 @@ class DecisionMakingTest(unittest.IsolatedAsyncioTestCase):
     )
     self.assertGreater(dm.last_model_output_time, 0.0)
 
+  async def test_interaction_status_tracks_in_progress_until_idle(self):
+    bus = FakeBus()
+    router = decision_making.DecisionMaking(bus)
+    self.assertFalse(router.interaction_in_progress.is_set())
+
+    # Talker finishes a holding phrase while Thinker is still IN_PROGRESS.
+    await router._handle_server_content({
+        "outputTranscription": {"text": "好的，我先帮您查一下位置。"},
+        "turnComplete": True,
+        "interactionStatus": "IN_PROGRESS",
+    })
+    self.assertFalse(router.model_generating.is_set())
+    self.assertTrue(router.interaction_in_progress.is_set())
+    self.assertGreater(router.interaction_in_progress_since, 0.0)
+    turn_events = [
+        e for e in bus.events
+        if e.type == decision_making.event_bus.EventType.TURN_COMPLETE
+    ]
+    self.assertEqual("IN_PROGRESS", turn_events[-1].data["interaction_status"])
+
+    # Thinker finishes and Talker speaks the final answer with IDLE.
+    await router._handle_server_content({
+        "outputTranscription": {"text": "上海浦东今天多云，18度。"},
+        "turnComplete": True,
+        "interactionStatus": "IDLE",
+    })
+    self.assertFalse(router.interaction_in_progress.is_set())
+    self.assertEqual(0.0, router.interaction_in_progress_since)
+    turn_events = [
+        e for e in bus.events
+        if e.type == decision_making.event_bus.EventType.TURN_COMPLETE
+    ]
+    self.assertEqual("IDLE", turn_events[-1].data["interaction_status"])
+
 
 class LanguageLockTest(unittest.TestCase):
 

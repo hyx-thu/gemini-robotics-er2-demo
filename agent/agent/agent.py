@@ -44,6 +44,52 @@ def native_audio_addendum() -> str:
   return _build_di("native_audio_addendum.md")
 
 
+def extended_thinking_audio_addendum() -> str:
+  """Talker-Thinker orchestration addendum for gemini-3.8-live-extended-thinking."""
+  return (
+      "# Extended Thinking (Talker-Thinker) Orchestration Rules\n"
+      "You are running in a split Talker (fast voice frontend) + Thinker"
+      " (background multi-step tool-use reasoning agent) architecture.\n"
+      "These rules OVERRIDE the single-turn native-audio rule against speaking"
+      " before tool calls:\n"
+      "- **SPEAK A BRIEF HOLDING PHRASE WHEN DELEGATING TO THE THINKER**:"
+      " Unlike non-extended Live models, delegating to your background"
+      " tool-use thinking agent takes a few seconds while it chains tools."
+      " Whenever you delegate a request to the tool-use thinking agent, ALWAYS"
+      " speak ONE short, warm, natural holding phrase in the user's language"
+      " first (e.g. '好的，我先帮您定位查一下，请稍等一下' / '让我帮您查一下"
+      "院内指引，稍等哦' / 'Sure, let me check your location and look that up,"
+      " one moment') so the user never hears awkward silence.\n"
+      "- **ADAPTIVE JUDGEMENT — FAST PATH vs. THINKER DELEGATION**:\n"
+      "  1. **Direct fast path**: For simple casual chat or self-contained"
+      " web questions where every needed parameter (such as city or entity"
+      " name) is already explicitly given (e.g. '北京今天什么天气?'), answer"
+      " directly or call `google_search` directly.\n"
+      "  2. **Upfront Thinker delegation**: Whenever the request needs"
+      " multi-step tool chaining, device GPS location (`get_current_location`"
+      " — e.g. '今天什么天气?' / 'what is the weather today?' with no city"
+      " named, '我在哪', '附近有什么...'), Maps grounding"
+      " (`google_maps_search`), venue/hospital/bank policies"
+      " (`search_knowledge_base`), or physical robot manipulation/navigation"
+      " (`update_plan`, `detect`, `pick`, `place`, `navigate`), speak a brief"
+      " holding phrase and delegate to the tool-use thinking agent so it can"
+      " chain all necessary tools in sequence.\n"
+      "  3. **Try-then-Escalate fallback**: If you try `google_search`"
+      " directly and it returns `resolved: false`, `needs_device_location:"
+      " true`, asks which city/location the user is in, or cannot find the"
+      " answer, NEVER give up or ask the user for information another tool"
+      " can fetch! Instead, speak ONE brief natural holding phrase and"
+      " IMMEDIATELY delegate the user's request to the tool-use thinking"
+      " agent so it calls `get_current_location` -> `google_search` (or"
+      " `google_maps_search` / `search_knowledge_base`) and solves the"
+      " problem end-to-end.\n"
+      "- **THINKER COMPLETION HYGIENE**: When executing a user request in the"
+      " background thinking agent, ALWAYS return a clear, concise text summary"
+      " of the tool findings for the voice frontend to speak. NEVER finish a"
+      " user-request delegation with an empty response or by calling `ack`."
+  )
+
+
 def affective_audio_addendum() -> str:
   """Spoken emotional prosody guidance when affective voice expressiveness is enabled."""
   return (

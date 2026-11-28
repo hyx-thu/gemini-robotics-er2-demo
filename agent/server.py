@@ -922,6 +922,8 @@ async def websocket_endpoint(
           affective_dialog=resolved_affective_dialog,
       ).rstrip()
       audio_parts = [stripped_di, agent_lib.native_audio_addendum()]
+      if "extended-thinking" in resolved_model.lower():
+        audio_parts.append(agent_lib.extended_thinking_audio_addendum())
       if resolved_affective_dialog:
         audio_parts.append(agent_lib.affective_audio_addendum())
       agent.developer_instruction = "\n\n".join(p for p in audio_parts if p)
