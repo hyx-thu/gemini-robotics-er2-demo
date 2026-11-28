@@ -94,6 +94,33 @@ class CascadeStreamTest(unittest.TestCase):
     self.stream.Send(msg)
     self.assertEqual([msg], self.stream._asr.sent)  # pylint: disable=protected-access
 
+  def test_hydrogen_cascade_clamps_invalid_thinking_config(self):
+    hclient = cascade_client.CascadeClient("models/gemini-4-hydrogen", "k")
+    hstream = hclient.create_stream()
+    with mock.patch.object(hstream, "_open_asr"):
+      hstream._configure({  # pylint: disable=protected-access
+          "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}},
+      })
+      self.assertEqual(
+          {"thinkingConfig": {"thinkingLevel": "LOW"}},
+          hclient.agent.generation_config,
+      )
+      hstream._configure({  # pylint: disable=protected-access
+          "generationConfig": {"thinkingConfig": {"thinkingLevel": "MINIMAL"}},
+      })
+      self.assertEqual(
+          {"thinkingConfig": {"thinkingLevel": "LOW"}},
+          hclient.agent.generation_config,
+      )
+      hstream._configure({  # pylint: disable=protected-access
+          "generationConfig": {"thinkingConfig": {"thinkingLevel": "XHIGH"}},
+      })
+      self.assertEqual(
+          {"thinkingConfig": {"thinkingLevel": "XHIGH"}},
+          hclient.agent.generation_config,
+      )
+    hstream.Shutdown()
+
 
 if __name__ == "__main__":
   unittest.main()

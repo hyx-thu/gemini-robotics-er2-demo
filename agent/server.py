@@ -117,26 +117,40 @@ def _resolve_ui_dir():
 # Cadence used for models that were not trained on the ack heartbeat protocol.
 _GENERIC_HEARTBEAT_INTERVAL_S = 6.0
 
-# Composite "Live + ER2" mode: extra DI for the Live front-end.
-_LIVE_FRONTEND_ADDENDUM = """### ROBOT TASKS ARE DELEGATED (LIVE + ER2 MODE) ###
+# Composite "Live + Robotics Planner" mode: extra DI for the Live front-end.
+_LIVE_FRONTEND_ADDENDUM_TMPL = """### ROBOT TASKS ARE DELEGATED (LIVE + {planner_upper} MODE) ###
 - You are the robot's voice and conversation partner. You do NOT drive the arm
   yourself: for any physical manipulation request (move / fetch / pick up / put /
   sort / stack / hand over objects, multi-step robot tasks) call
   `robot_task(instruction=...)` once, passing the user's request faithfully in
-  their own words. Gemini Robotics-ER 2 then plans and executes it with the
+  their own words. {planner_full} then plans and executes it with the
   camera and the arm.
 - After calling it, tell the user in one short sentence that the robot is on it.
   Do not invent steps, coordinates or results.
 - Messages that start with `[ROBOT]` are progress notes from the robot planner
-  (ER2), and `[ROBOT_TASK_RESULT] {...}` is the final result of your robot_task
+  ({planner_short}), and `[ROBOT_TASK_RESULT] {{...}}` is the final result of your robot_task
   call (status, goal, steps done, where it stopped) - neither comes from the
-  user. ER2 owns the plan and its tracking; you only communicate. Relay each to
+  user. {planner_short} owns the plan and its tracking; you only communicate. Relay each to
   the user in ONE or two short sentences in the user's language, then wait.
   Never call robot_task because of such a message.
 - If the user changes or cancels the task, call `robot_task` with the new request
   (it replaces the running one) or `stop`.
 - Keep using your other tools (look, navigate, stand, sit, gestures,
   talk_motion, search_knowledge_base, search, maps, location) directly as usual."""
+
+
+def _live_frontend_addendum(orchestrator_model: str) -> str:
+  if "hydrogen" in orchestrator_model.lower():
+    return _LIVE_FRONTEND_ADDENDUM_TMPL.format(
+        planner_upper="HYDROGEN",
+        planner_full="Gemini 4 Hydrogen",
+        planner_short="Hydrogen",
+    )
+  return _LIVE_FRONTEND_ADDENDUM_TMPL.format(
+      planner_upper="ER2",
+      planner_full="Gemini Robotics-ER 2",
+      planner_short="ER2",
+  )
 _GENERIC_POST_SPEECH_GRACE_S = 2.5
 
 # DI lines written for the text-only ER + TTS path that contradict native
@@ -241,9 +255,14 @@ def resolve_thinking_level(
           model_name, session_override,
       )
     return "none"
-  if session_override is not None:
-    return session_override
-  return spec.thinking_level
+  requested = session_override if session_override is not None else spec.thinking_level
+  clamped = session_config.clamp_thinking_level(model_name, requested)
+  if requested and clamped != requested.lower():
+    logger.warning(
+        "Model %s does not support thinking level %r (allowed: %s); using %r",
+        model_name, requested, spec.supported_thinking_levels, clamped,
+    )
+  return clamped
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +343,7 @@ async def api_server_defaults(request: fastapi.Request):
           name: {
               "default": spec.thinking_level,
               "supported": spec.supports_thinking,
+              "levels": list(spec.supported_thinking_levels),
           }
           for name, spec in session_config.KNOWN_MODELS.items()
       },
@@ -951,7 +971,12 @@ async def websocket_endpoint(
       live_tools, er_tools = tools_lib.split_for_orchestration(agent_tools)
       agent_tools = live_tools
       agent.developer_instruction = (
-          agent.developer_instruction.rstrip() + "\n\n" + _LIVE_FRONTEND_ADDENDUM
+          agent.developer_instruction.rstrip()
+          + "\n\n"
+          + _live_frontend_addendum(orchestrator_model)
+      )
+      orch_thinking_override = (
+          session_cfg.thinking_level if spec.supports_thinking else None
       )
       er_orchestrator_config = {
           "model": orchestrator_model,
@@ -959,7 +984,9 @@ async def websocket_endpoint(
           "system_instruction": (
               agent.system_instruction + "\n\n" + er_developer_instruction
           ),
-          "thinking_level": session_cfg.thinking_level or "low",
+          "thinking_level": resolve_thinking_level(
+              orchestrator_model, orch_thinking_override
+          ),
       }
       # The Live front-end does not run the robot observe->act loop; the ER
       # orchestrator sends its own heartbeats while a task is active.

@@ -315,6 +315,7 @@ _disabled_live_models: set[str] = set()
 
 # Non-Live LLMs run as a cascade: Gemini ASR -> generateContent -> our TTS.
 CASCADE_MODELS = frozenset({
+    "gemini-4-hydrogen",
     "gemini-4-argon",
     "gemini-robotics-er-2-preview",
 })
@@ -323,6 +324,7 @@ CASCADE_MODELS = frozenset({
 # delegates robot task orchestration to a non-streaming model used as a tool.
 ORCHESTRATED_MODELS: dict[str, tuple[str, str]] = {
     "gemini-3.8-live+er2": ("gemini-3.8-live", "gemini-robotics-er-2-preview"),
+    "gemini-3.8-live+hydrogen": ("gemini-3.8-live", "gemini-4-hydrogen"),
 }
 
 

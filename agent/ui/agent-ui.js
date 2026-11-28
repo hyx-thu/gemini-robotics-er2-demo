@@ -44,12 +44,15 @@ const ENDPOINT_MODELS = {
   gemini_live_api: [
     { model: 'models/gemini-robotics-er-2-streaming-preview', label: 'models/gemini-robotics-er-2-streaming-preview', modality: 'TEXT', textOnly: true },
     { model: 'models/gemini-robotics-er-2-preview', label: 'models/gemini-robotics-er-2-preview (Gemini Platform)', modality: 'TEXT', textOnly: true },
+    // Cascade: Gemini ASR -> gemini-4-hydrogen (Vertex AI global generateContent) -> server TTS.
+    { model: 'models/gemini-4-hydrogen', label: 'models/gemini-4-hydrogen (Gemini Platform · ASR + TTS)', modality: 'TEXT', textOnly: true },
     { model: 'models/gemini-3.8-live', label: 'models/gemini-3.8-live', modality: 'AUDIO', textOnly: false },
     { model: 'models/gemini-3.8-live-extended-thinking', label: 'models/gemini-3.8-live-extended-thinking', modality: 'AUDIO', textOnly: false },
     // Cascade: Gemini ASR -> gemini-4-argon (generateContent) -> server TTS.
     { model: 'models/gemini-4-argon', label: 'gemini-4-argon (ASR + TTS cascade)', modality: 'TEXT', textOnly: true },
-    // Gemini 3.8 Live for voice + light tools; ER2 (non-streaming) plans robot tasks.
-    { model: 'models/gemini-3.8-live+er2', label: 'gemini-3.8-live + ER2 planner (Gemini Platform)', modality: 'AUDIO', textOnly: false }
+    // Gemini 3.8 Live for voice + light tools; ER2 or Hydrogen (non-streaming) plans robot tasks.
+    { model: 'models/gemini-3.8-live+er2', label: 'gemini-3.8-live + ER2 planner (Gemini Platform)', modality: 'AUDIO', textOnly: false },
+    { model: 'models/gemini-3.8-live+hydrogen', label: 'gemini-3.8-live + Hydrogen planner (Gemini Platform)', modality: 'AUDIO', textOnly: false }
   ]
 };
 
@@ -85,11 +88,25 @@ function saveThinkingLevel(model, level) {
 }
 
 // The level that will be sent on the next Connect for the given model:
-// unsupported → 'none'; else user's saved choice; else model default.
+// unsupported → 'none'; else user's saved choice (if allowed by this model); else model default.
+function allowedThinkingLevels(model) {
+  const info = modelThinkingInfo[modelKey(model)];
+  if (info && Array.isArray(info.levels) && info.levels.length) {
+    return info.levels;
+  }
+  const key = modelKey(model);
+  if (key === 'gemini-4-hydrogen') return ['low', 'medium', 'high', 'xhigh'];
+  if (key === 'gemini-4-argon') return ['low', 'medium', 'high'];
+  return ['none', 'minimal', 'low', 'medium', 'high'];
+}
+
 function pendingThinkingLevel(model) {
   const info = modelThinkingInfo[modelKey(model)];
   if (info && info.supported === false) return 'none';
-  return savedThinkingLevel(model) || (info && info.default) || 'low';
+  const allowed = allowedThinkingLevels(model);
+  const saved = savedThinkingLevel(model);
+  if (saved && allowed.includes(saved)) return saved;
+  return (info && info.default) || (allowed.includes('low') ? 'low' : allowed[0]);
 }
 
 // Level the *current* live session was started with (null when offline).
@@ -245,18 +262,31 @@ function syncThinkingLevelForModel(model) {
   if (sel) {
     const info = modelThinkingInfo[modelKey(model)];
     const help = sel.parentElement && sel.parentElement.previousElementSibling;
+    const allowed = allowedThinkingLevels(model);
     if (info && info.supported === false) {
+      Array.from(sel.options).forEach(opt => {
+        opt.disabled = false;
+        opt.hidden = false;
+      });
       sel.value = 'none';
       sel.disabled = true;
       sel.title = 'This model does not support thinking levels';
       if (help) help.textContent = 'Not supported by this model (always off).';
     } else {
+      Array.from(sel.options).forEach(opt => {
+        const ok = allowed.includes(opt.value);
+        opt.disabled = !ok;
+        opt.hidden = !ok;
+      });
       sel.disabled = false;
       sel.title = '';
       sel.value = pendingThinkingLevel(model);
-      if (help) help.textContent =
-        'Controls how much the model thinks before responding. ' +
-        'Saved immediately; takes effect on the next Connect.';
+      if (help) {
+        const restricted = !allowed.includes('none') || allowed.includes('xhigh');
+        help.textContent = restricted
+          ? `Supported levels for ${modelKey(model)}: ${allowed.map(l => l.toUpperCase()).join(' / ')}. Saved immediately; takes effect on the next Connect.`
+          : 'Controls how much the model thinks before responding. Saved immediately; takes effect on the next Connect.';
+      }
     }
   }
   renderThinkingStatus();
@@ -617,7 +647,11 @@ async function initServerDefaults() {
     if (!localModel ||
       (defaults.available_models &&
         !defaults.available_models.includes(localModel))) {
-      selectedModel = defaults.model;
+      selectedModel =
+        defaults.default_model ||
+        defaults.model ||
+        (ENDPOINT_MODELS[selectedEndpointType] &&
+          ENDPOINT_MODELS[selectedEndpointType][0].model);
       localStorage.setItem('lite_model', selectedModel);
     } else {
       selectedModel = localModel;
@@ -1264,7 +1298,7 @@ function renderToolSteps() {
 
   panel.classList.remove('hidden');
   const badge = document.getElementById('plan-agent');
-  if (badge && !entries.some(e => e.agent === 'er2')) {
+  if (badge && !entries.some(e => e.agent === 'er2' || e.agent === 'hydrogen')) {
     badge.classList.add('hidden');
   }
   const statusEl = document.getElementById('plan-status');
@@ -1406,9 +1440,10 @@ function onToolStarted(msg) {
     const label = TOOL_STEP_EXCLUDED.has(msg.name)
       ? `${msg.name}(${_shortArg(JSON.stringify(msg.args || {}), 40)})`
       : formatAutoToolStep({ name: msg.name, args: msg.args || {}, state: 'running', result: null });
+    const prefix = msg.agent === 'hydrogen' ? '🤖 Hydrogen · ' : (msg.agent === 'er2' ? '🤖 ER2 · ' : '🔧 ');
     const rowEl = appendMessage(
       'tool_call tool_call_pending',
-      `${msg.agent === 'er2' ? '🤖 ER2 · ' : '🔧 '}[${num}] ⏳ ${label}…`
+      `${prefix}[${num}] ⏳ ${label}…`
     );
     pendingToolRows.set(id, { rowEl, num });
   }
@@ -1503,15 +1538,16 @@ function onToolCompletedForPlan(msg) {
   renderToolSteps();
 }
 
-// Composite "Live + ER2" mode: make it obvious that the ER2 planner (not the
-// Live voice model) plans, executes and tracks the robot task.
+// Composite "Live + Robotics Planner" mode: make it obvious that the ER2 /
+// Hydrogen planner (not the Live voice model) plans, executes and tracks the robot task.
 function renderEr2Status(msg) {
   const badge = document.getElementById('plan-agent');
   const model = (msg.model || 'ER2').replace(/^models\//, '');
+  const tag = msg.planner_label || (/hydrogen/i.test(model) ? 'Hydrogen' : 'ER2');
   let text = '', line = '';
   if (msg.state === 'started') {
-    text = '🤖 ER2 planning…';
-    line = `🤖 ER2 planner (${model}) took over the task: “${msg.instruction || ''}”`;
+    text = `🤖 ${tag} planning…`;
+    line = `🤖 ${tag} planner (${model}) took over the task: “${msg.instruction || ''}”`;
     // Clear any stale steps from an earlier plan before showing the header.
     planState = {
       ...createEmptyPlanState(),
@@ -1535,13 +1571,13 @@ function renderEr2Status(msg) {
     const hud = document.getElementById('plan-hud');
     if (hud) hud.classList.add('hidden');
   } else if (msg.state === 'executing') {
-    text = '🤖 ER2 executing';
-    line = `🤖 ER2 planned ${msg.steps || ''} steps and is executing / tracking them`;
+    text = `🤖 ${tag} executing`;
+    line = `🤖 ${tag} planned ${msg.steps || ''} steps and is executing / tracking them`;
   } else if (msg.state === 'finished') {
     const r = msg.result || {};
     const ok = r.status === 'done';
-    text = ok ? '🤖 ER2 ✓ done' : `🤖 ER2 ✗ ${r.status || 'stopped'}`;
-    line = `🤖 ER2 finished: ${r.status} (${r.steps_done}/${r.steps_total} steps, ${r.duration_s}s) → result handed to the Live model`;
+    text = ok ? `🤖 ${tag} ✓ done` : `🤖 ${tag} ✗ ${r.status || 'stopped'}`;
+    line = `🤖 ${tag} finished: ${r.status} (${r.steps_done}/${r.steps_total} steps, ${r.duration_s}s) → result handed to the Live model`;
     if (planState.mode === 'plan') {
       planState.status = ok ? 'done' : 'failed';
       planState.turnClosed = true;
@@ -2139,6 +2175,7 @@ function handleJsonMessage(msg) {
       const result =
         msg.result !== undefined ? formatFunctionResult(msg.result) : '';
 
+      const agentPrefix = msg.agent === 'hydrogen' ? '🤖 Hydrogen · ' : (msg.agent === 'er2' ? '🤖 ER2 · ' : '🔧 ');
       let finalNode;
       if (result) {
         // Render as collapsible details
@@ -2148,7 +2185,7 @@ function handleJsonMessage(msg) {
 
         const summary = document.createElement('summary');
         summary.className = 'tool_call_summary';
-        summary.textContent = `${msg.agent === 'er2' ? '🤖 ER2 · ' : '🔧 '}[${displayNum}] ${desc.summary}`;
+        summary.textContent = `${agentPrefix}[${displayNum}] ${desc.summary}`;
         summary.title = `${msg.name}(${msg.args ? JSON.stringify(msg.args) : ''})`;
         details.appendChild(summary);
 
@@ -2160,7 +2197,7 @@ function handleJsonMessage(msg) {
       } else {
         const msgDiv = document.createElement('div');
         msgDiv.className = 'message tool_call';
-        msgDiv.textContent = `${msg.agent === 'er2' ? '🤖 ER2 · ' : '🔧 '}[${displayNum}] ${desc.summary}`;
+        msgDiv.textContent = `${agentPrefix}[${displayNum}] ${desc.summary}`;
         finalNode = msgDiv;
       }
 

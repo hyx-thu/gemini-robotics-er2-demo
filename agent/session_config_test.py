@@ -313,6 +313,100 @@ class ModelCapabilityTest(unittest.TestCase):
     self.assertFalse(acfg["affective_dialog"])
     self.assertEqual(30, len(acfg["voices"]))
 
+  def test_hydrogen_model_modes_and_thinking_guards(self):
+    import os
+    from unittest import mock
+    from fastapi import testclient
+    from core import er_orchestrator
+    from model import live_api_client
+    from model import vertex_rest
+
+    # 1. Registry & routing: standalone cascade + composite Live+Hydrogen.
+    self.assertIn("gemini-4-hydrogen", session_config.KNOWN_MODELS)
+    self.assertIn("gemini-3.8-live+hydrogen", session_config.KNOWN_MODELS)
+    self.assertIn("gemini-4-hydrogen", vertex_rest.VERTEX_REST_MODELS)
+    self.assertIn("gemini-4-hydrogen", live_api_client.CASCADE_MODELS)
+    self.assertEqual(
+        "gemini-4-hydrogen",
+        live_api_client.orchestrator_model("models/gemini-3.8-live+hydrogen"),
+    )
+    self.assertEqual(
+        "gemini-3.8-live",
+        live_api_client.wire_model("models/gemini-3.8-live+hydrogen"),
+    )
+
+    # 2. Vertex-first global endpoint for gemini-4-hydrogen.
+    with mock.patch.dict(
+        os.environ,
+        {"VERTEX_PROJECT": "test-proj", "LIVE_BACKEND": ""},
+        clear=False,
+    ), mock.patch.object(vertex_rest, "_token", return_value="tok"):
+      self.assertTrue(vertex_rest.uses_vertex("models/gemini-4-hydrogen"))
+      url, headers, backend = vertex_rest.endpoint(
+          "models/gemini-4-hydrogen", "generateContent", "k"
+      )
+      self.assertEqual("vertex", backend)
+      self.assertEqual(
+          "https://aiplatform.googleapis.com/v1/projects/test-proj/"
+          "locations/global/publishers/google/models/"
+          "gemini-4-hydrogen:generateContent",
+          url,
+      )
+      self.assertEqual("Bearer tok", headers["Authorization"])
+
+    # 3. Thinking level guard: Hydrogen accepts low/medium/high/xhigh and
+    #    clamps none/minimal -> low (never emits thinkingBudget or MINIMAL).
+    for ok_level in ("low", "medium", "high", "xhigh"):
+      self.assertEqual(
+          ok_level,
+          server.resolve_thinking_level("models/gemini-4-hydrogen", ok_level),
+      )
+      self.assertEqual(
+          {"thinkingLevel": ok_level.upper()},
+          session_config.build_rest_thinking_config("gemini-4-hydrogen", ok_level),
+      )
+    for bad_level in ("none", "minimal"):
+      self.assertEqual(
+          "low",
+          server.resolve_thinking_level("models/gemini-4-hydrogen", bad_level),
+      )
+      cfg = session_config.build_rest_thinking_config("gemini-4-hydrogen", bad_level)
+      self.assertEqual({"thinkingLevel": "LOW"}, cfg)
+      self.assertNotIn("thinkingBudget", cfg)
+
+    # ER2 still clamps unsupported xhigh -> high cleanly.
+    self.assertEqual(
+        "high",
+        server.resolve_thinking_level(
+            "gemini-robotics-er-2-streaming-preview", "xhigh"
+        ),
+    )
+
+    # 4. Composite Live+Hydrogen orchestrator labels itself "Hydrogen".
+    orch = er_orchestrator.ErOrchestrator(
+        session=object(),
+        model="gemini-4-hydrogen",
+        api_key="k",
+        system_instruction="si",
+        tools=[],
+        thinking_level="none",
+    )
+    self.assertEqual("Hydrogen", orch._tag)  # pylint: disable=protected-access
+    self.assertEqual("hydrogen", orch._agent_id)  # pylint: disable=protected-access
+
+    # 5. /api/server_defaults exposes Hydrogen + supported thinking levels.
+    app = server.create_app(server.ServerConfig(api_key="test-key"))
+    client = testclient.TestClient(app)
+    defs = client.get("/api/server_defaults").json()
+    self.assertIn("gemini-4-hydrogen", defs["models"])
+    self.assertIn("gemini-3.8-live+hydrogen", defs["models"])
+    self.assertEqual(
+        ["low", "medium", "high", "xhigh"],
+        defs["thinking"]["gemini-4-hydrogen"]["levels"],
+    )
+    self.assertEqual("TEXT", server.resolve_response_modality("models/gemini-4-hydrogen", "AUDIO"))
+    self.assertEqual("AUDIO", server.resolve_response_modality("models/gemini-3.8-live+hydrogen", "AUDIO"))
+
 
 
 

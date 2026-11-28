@@ -7,6 +7,7 @@ Gemini Developer API (AI Studio, API key) only as a fallback.
 Verified on Gemini Enterprise Agent Platform / Vertex AI (project
 elated-terminal-503102-u0) - all on the ``global`` location:
   gemini-robotics-er-2-preview (Public Preview on Gemini Platform),
+  gemini-4-hydrogen (GA on Gemini Platform),
   gemini-3.8-flash-tts, gemini-3.8-flash-lite-tts, gemini-4-argon,
   gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.5-transcribe.
 
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 VERTEX_REST_MODELS = frozenset({
     "gemini-robotics-er-2-preview",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash-tts",
     "gemini-3.8-flash-lite-tts",
     "gemini-4-argon",

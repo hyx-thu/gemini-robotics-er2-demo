@@ -19,6 +19,7 @@ class EndpointType(enum.Enum):
 # Supported thinking levels for the Gemini API.
 # "none" disables thinking (no thinkingConfig sent).
 THINKING_LEVELS = ("none", "minimal", "low", "medium", "high")
+ALL_THINKING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh")
 DEFAULT_THINKING_LEVEL = "low"
 
 # Canonical catalog of all 30 official Gemini Live & Gemini TTS prebuilt human
@@ -121,18 +122,23 @@ class ModelSpec:
   # the post-speech grace and uses a heartbeat text that spells out that
   # user requests take precedence over the timer.
   heartbeat_native: bool = True
+  # Allowed thinking levels for this model. Gemini 4 models (Hydrogen, Argon)
+  # reject MINIMAL and thinkingBudget=0 with HTTP 400; Hydrogen additionally
+  # supports "xhigh".
+  supported_thinking_levels: tuple[str, ...] = THINKING_LEVELS
   # Future attributes: temperature, max_output_tokens, etc.
 
 
 # Registry of known models and their default attributes.
 # Only public Gemini Live API models are included for Lite.
-# thinking_level: "none" = disabled, "minimal"/"low"/"medium"/"high" = API thinking levels.
+# thinking_level: "none" = disabled, "minimal"/"low"/"medium"/"high"/"xhigh" = API thinking levels.
 KNOWN_MODELS: dict[str, ModelSpec] = {
     "gemini-3.8-live": ModelSpec(
         name="gemini-3.8-live",
         thinking_level="none",
         supports_thinking=False,        # 1007: Thinking level is not supported
         supports_blocking_tools=False,  # 1007: BLOCKING function calls not supported
+        supported_thinking_levels=("none",),
         heartbeat_native=False,
     ),
     "gemini-3.8-live-extended-thinking": ModelSpec(
@@ -155,11 +161,23 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
         response_modalities=("TEXT",),
         heartbeat_native=True,
     ),
+    # Gemini 4 Hydrogen (GA on Gemini Enterprise Agent Platform / Vertex AI
+    # global generateContent): runs via CascadeClient (Vertex ASR -> Hydrogen
+    # REST -> server TTS) when selected directly, or via ErOrchestrator in
+    # gemini-3.8-live+hydrogen. Rejects MINIMAL and thinkingBudget=0 (HTTP 400).
+    "gemini-4-hydrogen": ModelSpec(
+        name="gemini-4-hydrogen",
+        thinking_level="low",
+        supported_thinking_levels=("low", "medium", "high", "xhigh"),
+        response_modalities=("TEXT",),
+        heartbeat_native=False,
+    ),
     # Cascade: Gemini ASR (gemini-3.5-transcribe-live) -> gemini-4-argon via
     # generateContent -> our TTS (model/cascade_client.py). Not a Live model.
     "gemini-4-argon": ModelSpec(
         name="gemini-4-argon",
-        thinking_level="low",          # MINIMAL is rejected (400)
+        thinking_level="low",          # MINIMAL and thinkingBudget=0 rejected (400)
+        supported_thinking_levels=("low", "medium", "high"),
         response_modalities=("TEXT",),
         heartbeat_native=False,
     ),
@@ -170,6 +188,17 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
         thinking_level="none",
         supports_thinking=False,
         supports_blocking_tools=False,
+        supported_thinking_levels=("none",),
+        heartbeat_native=False,
+    ),
+    # Gemini 3.8 Live talks to the user; robot task orchestration is delegated
+    # to gemini-4-hydrogen (non-streaming) via the robot_task tool.
+    "gemini-3.8-live+hydrogen": ModelSpec(
+        name="gemini-3.8-live+hydrogen",
+        thinking_level="none",
+        supports_thinking=False,
+        supports_blocking_tools=False,
+        supported_thinking_levels=("none",),
         heartbeat_native=False,
     ),
     "robotics_er_live_text_only_2p0_no_safety_classifiers": ModelSpec(
@@ -191,6 +220,41 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
 
 # Fallback spec for unknown models.
 DEFAULT_MODEL_SPEC = ModelSpec(name="default", thinking_level=DEFAULT_THINKING_LEVEL)
+
+
+def clamp_thinking_level(model_name: str, requested: str | None) -> str:
+  """Return a valid thinking level for ``model_name`` (never triggers HTTP 400)."""
+  norm = (model_name or "").removeprefix("models/")
+  spec = KNOWN_MODELS.get(norm, DEFAULT_MODEL_SPEC)
+  if not spec.supports_thinking:
+    return "none"
+  candidate = (requested or spec.thinking_level or DEFAULT_THINKING_LEVEL).lower()
+  if candidate in spec.supported_thinking_levels:
+    return candidate
+  if candidate == "xhigh" and "high" in spec.supported_thinking_levels:
+    return "high"
+  return spec.thinking_level
+
+
+def build_rest_thinking_config(
+    model_name: str, thinking_level: str | None
+) -> dict[str, object] | None:
+  """Build a safe REST generateContent thinkingConfig dict for ``model_name``.
+
+  Gemini 4 models (gemini-4-hydrogen, gemini-4-argon) reject thinkingBudget and
+  THINKING_LEVEL_MINIMAL with HTTP 400; this helper clamps to a supported
+  thinkingLevel and only emits thinkingBudget=0 for ER models that accept it.
+  """
+  norm = (model_name or "").removeprefix("models/").lower()
+  spec = KNOWN_MODELS.get(norm, DEFAULT_MODEL_SPEC)
+  if not spec.supports_thinking:
+    return None
+  level = clamp_thinking_level(norm, thinking_level)
+  if level == "none":
+    if "robotics" in norm:
+      return {"thinkingBudget": 0}
+    return None
+  return {"thinkingLevel": level.upper()}
 
 
 @dataclasses.dataclass

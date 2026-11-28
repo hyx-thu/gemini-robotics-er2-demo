@@ -1641,7 +1641,7 @@ kbd {
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
   z-index: 100;
   padding: 4px;
-  max-height: 300px;
+  max-height: 380px;
   overflow-y: auto;
 }
 

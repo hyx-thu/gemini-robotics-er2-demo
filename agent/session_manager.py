@@ -913,18 +913,17 @@ class SessionManager:
 
     # Add thinking config if a level is set. includeThoughts streams the
     # model's reasoning summaries back so the UI can render them.
-    # For default-thinking models (Robotics-ER, Argon), omitting thinkingConfig
-    # when thinking_level == "none" leaves the model's built-in dynamic thinking
+    # For default-thinking Robotics-ER models, omitting thinkingConfig when
+    # thinking_level == "none" leaves the model's built-in dynamic thinking
     # budget (~400-600 thought tokens) enabled; explicitly pass thinkingBudget=0
-    # to disable thinking.
+    # to disable thinking. Gemini 4 models (Hydrogen, Argon) reject
+    # thinkingBudget=0 with HTTP 400 and always use thinkingLevel instead.
     if self.thinking_level and self.thinking_level != "none":
       setup_dict["setup"]["generationConfig"]["thinkingConfig"] = {
           "thinkingLevel": self.thinking_level.upper(),
           "includeThoughts": True,
       }
-    elif self.thinking_level == "none" and (
-        "robotics" in model_name or "argon" in model_name
-    ):
+    elif self.thinking_level == "none" and "robotics" in model_name:
       setup_dict["setup"]["generationConfig"]["thinkingConfig"] = {
           "thinkingBudget": 0,
       }

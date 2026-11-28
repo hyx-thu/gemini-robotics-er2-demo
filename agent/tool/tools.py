@@ -1043,7 +1043,8 @@ def robot_task_tool() -> dict[str, Any]:
       name="robot_task",
       description=(
           "Hand a PHYSICAL robot task to the robotics planner (Gemini"
-          " Robotics-ER 2), which sees the camera, plans the steps and drives"
+          " Robotics-ER 2 or Gemini 4 Hydrogen), which sees the camera, plans"
+          " the steps and drives"
           " the arm (detect / pick / place ...) on its own. Use it for any"
           " request to move, fetch, pick up, put, sort, stack or hand over"
           " objects. Pass the user's request faithfully in their own words"
