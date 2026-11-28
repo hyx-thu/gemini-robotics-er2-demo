@@ -3520,8 +3520,12 @@ modalTabs.forEach(tab => {
 });
 
 // Fetch and display agent config
+let agentConfigLoaded = false;
+
 async function loadAgentConfig(name = selectedAgentName, model = selectedModel) {
   if (!name) return;
+  const updBtn = document.getElementById('update-prompt-btn');
+  if (updBtn && !agentConfigLoaded) updBtn.disabled = true;
   try {
     let url = `/api/agent_config/${encodeURIComponent(name)}?endpoint_type=${encodeURIComponent(selectedEndpointType)}&scenario=${encodeURIComponent(selectedScenarioId || 'default')}`;
     if (model) {
@@ -3585,6 +3589,8 @@ async function loadAgentConfig(name = selectedAgentName, model = selectedModel) 
       cfg.heartbeat_min_delay_seconds !== undefined ? cfg.heartbeat_min_delay_seconds : '';
     document.getElementById('config-use-event-driven-heartbeat').checked =
       !!cfg.use_event_driven_heartbeat;
+    agentConfigLoaded = true;
+    if (updBtn) updBtn.disabled = false;
 
   } catch (e) {
     console.error('Failed to load agent config:', e);
@@ -3609,6 +3615,12 @@ if (settingsBtn) {
 let updatePromptBtn = document.getElementById('update-prompt-btn');
 if (updatePromptBtn) {
   updatePromptBtn.onclick = async () => {
+    // Guard against submitting uninitialized DOM defaults (e.g. an unchecked
+    // heartbeat checkbox) before loadAgentConfig() has populated the form.
+    if (!agentConfigLoaded) {
+      await loadAgentConfig(selectedAgentName, selectedModel);
+      if (!agentConfigLoaded) return;
+    }
     const newDeveloperPrompt =
       document.getElementById('config-developer-prompt') ? document.getElementById('config-developer-prompt').value : '';
     const newHeartbeatText =

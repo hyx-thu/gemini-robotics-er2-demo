@@ -1930,11 +1930,25 @@ class SessionManager:
             ):
               await asyncio.sleep(0.5)
               continue
-            while (
-                self.decision_making is not None
-                and self.decision_making.speaking.is_set()
+            # Respect idle-skip for non-heartbeat-native models (e.g. 3.8 Live,
+            # 3.8 Live Extended Thinking, Hydrogen) even in legacy mode so
+            # heartbeats never hijack normal conversation turns.
+            if (
+                self.heartbeat_only_when_task_active
+                and not (
+                    self.tool_handler is not None
+                    and self.tool_handler.task_active()
+                )
             ):
-              await asyncio.sleep(1.0)
+              await asyncio.sleep(0.5)
+              continue
+            if self.decision_making is not None and (
+                self.decision_making.speaking.is_set()
+                or self.decision_making.model_generating.is_set()
+                or self.decision_making.user_speaking.is_set()
+            ):
+              await asyncio.sleep(0.5)
+              continue
 
             heartbeat_msg = {
                 "clientContent": {

@@ -407,6 +407,27 @@ class ModelCapabilityTest(unittest.TestCase):
     self.assertEqual("TEXT", server.resolve_response_modality("models/gemini-4-hydrogen", "AUDIO"))
     self.assertEqual("AUDIO", server.resolve_response_modality("models/gemini-3.8-live+hydrogen", "AUDIO"))
 
+  def test_legacy_heartbeat_loop_respects_idle_skip_and_native_audio_generation(self):
+    import os
+    # 1. index.html defaults the event-driven checkbox to checked and disables
+    #    Update Instructions until loadAgentConfig() populates the form.
+    index_path = os.path.join(os.path.dirname(__file__), "ui", "index.html")
+    html = open(index_path, encoding="utf-8").read()
+    self.assertIn(
+        'id="config-use-event-driven-heartbeat" checked', html
+    )
+    self.assertIn(
+        'id="update-prompt-btn" class="btn btn-primary" disabled', html
+    )
+    # 2. session_manager legacy heartbeat branch guards against idle-skip and
+    #    active native-audio generation / user speech.
+    sm_path = os.path.join(os.path.dirname(__file__), "session_manager.py")
+    sm_src = open(sm_path, encoding="utf-8").read()
+    legacy_part = sm_src.split("# Legacy fixed-interval heartbeat", 1)[1]
+    self.assertIn("self.heartbeat_only_when_task_active", legacy_part)
+    self.assertIn("self.decision_making.model_generating.is_set()", legacy_part)
+    self.assertIn("self.decision_making.user_speaking.is_set()", legacy_part)
+
 
 
 

@@ -330,12 +330,12 @@
                 <input type="number" id="config-heartbeat-min-delay" step="0.1" min="0.0" />
               </div>
               <div class="config-item" style="grid-column: span 2; flex-direction: row; align-items: center; gap: 8px; margin-top: 5px;">
-                <input type="checkbox" id="config-use-event-driven-heartbeat" style="margin: 0;" />
+                <input type="checkbox" id="config-use-event-driven-heartbeat" checked style="margin: 0;" />
                 <label style="margin: 0; font-weight: normal;">Use Event-Driven Heartbeat</label>
               </div>
             </div>
             <div style="display: flex; gap: 10px; margin-top: 10px;">
-              <button id="update-prompt-btn" class="btn btn-primary">Update Instructions</button>
+              <button id="update-prompt-btn" class="btn btn-primary" disabled>Update Instructions</button>
               <button id="reset-prompt-btn" class="btn" disabled>Reset to Default</button>
             </div>
           </div>
@@ -515,7 +515,7 @@
     </div>
     <script src="/static/media-handler.js?v=7"></script>
     <script src="/static/agent-client.js?v=2"></script>
-    <script src="/static/agent-ui.js?v=68"></script>
+    <script src="/static/agent-ui.js?v=69"></script>
     <script type="importmap">{ "imports": { "three": "/static/vendor/three/three.module.min.js" } }</script>
     <script type="module" src="/static/robot-twin.js?v=27"></script>
   </body>
