@@ -82,9 +82,9 @@ def normalize_voice_name(
 def uses_wire_affective_dialog_flag(model_name: str) -> bool:
   """Return True only for 2.5 native-audio Live models that take enableAffectiveDialog on the wire.
 
-  On Gemini 3.8 Live (Beyond architecture), affective dialog is natively built
-  into the model weights and sending the legacy 2.5 `enableAffectiveDialog` JSON
-  field closes the WebSocket with code 1007.
+  On Gemini 3.8 / 4 Live (Beyond architecture), affective dialog is natively
+  built into the model weights and sending the legacy 2.5
+  `enableAffectiveDialog` JSON field closes the WebSocket with code 1007.
   """
   norm = (model_name or "").removeprefix("models/").lower()
   return "2.5" in norm and "tts" not in norm
@@ -133,18 +133,19 @@ class ModelSpec:
 # Only public Gemini Live API models are included for Lite.
 # thinking_level: "none" = disabled, "minimal"/"low"/"medium"/"high"/"xhigh" = API thinking levels.
 KNOWN_MODELS: dict[str, ModelSpec] = {
-    "gemini-3.8-live": ModelSpec(
-        name="gemini-3.8-live",
-        thinking_level="none",
-        supports_thinking=False,        # 1007: Thinking level is not supported
-        supports_blocking_tools=False,  # 1007: BLOCKING function calls not supported
-        supported_thinking_levels=("none",),
-        heartbeat_native=False,
-    ),
-    "gemini-3.8-live-extended-thinking": ModelSpec(
-        name="gemini-3.8-live-extended-thinking",
+    # Gemini 4 Live (GA on Gemini Developer API / AI Studio): unified endpoint
+    # replacing both gemini-3.8-live and gemini-3.8-live-extended-thinking.
+    # - thinking_level "none" / "minimal": fast Talker-only mode (>3x lower TTFA,
+    #   supports BLOCKING + NON_BLOCKING tools and response scheduling).
+    # - thinking_level "low" / "medium" / "high": deeper thinking mode backed by
+    #   Talker (v4xs Rev26) + Gemini 4 Hydrogen Thinker (v5s A2A); requires
+    #   NON_BLOCKING tools and omits response scheduling (no XHIGH / budget).
+    "gemini-4-live": ModelSpec(
+        name="gemini-4-live",
         thinking_level="low",
-        supports_blocking_tools=False,  # 1007: BLOCKING function calls not supported
+        supports_thinking=True,
+        supports_blocking_tools=True,
+        supported_thinking_levels=("none", "minimal", "low", "medium", "high"),
         heartbeat_native=False,
     ),
     "gemini-robotics-er-2-streaming-preview": ModelSpec(
@@ -154,7 +155,7 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
     ),
     # Public Preview on Gemini Enterprise Agent Platform (Vertex AI global
     # generateContent); runs via CascadeClient (Vertex ASR -> ER2 REST -> TTS)
-    # when selected directly, or via ErOrchestrator in gemini-3.8-live+er2.
+    # when selected directly, or via ErOrchestrator in gemini-4-live+er2.
     "gemini-robotics-er-2-preview": ModelSpec(
         name="gemini-robotics-er-2-preview",
         thinking_level="low",
@@ -164,7 +165,7 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
     # Gemini 4 Hydrogen (GA on Gemini Enterprise Agent Platform / Vertex AI
     # global generateContent): runs via CascadeClient (Vertex ASR -> Hydrogen
     # REST -> server TTS) when selected directly, or via ErOrchestrator in
-    # gemini-3.8-live+hydrogen. Rejects MINIMAL and thinkingBudget=0 (HTTP 400).
+    # gemini-4-live+hydrogen. Rejects MINIMAL and thinkingBudget=0 (HTTP 400).
     "gemini-4-hydrogen": ModelSpec(
         name="gemini-4-hydrogen",
         thinking_level="low",
@@ -181,23 +182,23 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
         response_modalities=("TEXT",),
         heartbeat_native=False,
     ),
-    # Gemini 3.8 Live talks to the user; robot task orchestration is delegated
-    # to gemini-robotics-er-2-preview (non-streaming) via the robot_task tool.
-    "gemini-3.8-live+er2": ModelSpec(
-        name="gemini-3.8-live+er2",
+    # Gemini 4 Live (fast Talker-only mode) talks to the user; robot task
+    # orchestration is delegated to gemini-robotics-er-2-preview via robot_task.
+    "gemini-4-live+er2": ModelSpec(
+        name="gemini-4-live+er2",
         thinking_level="none",
         supports_thinking=False,
-        supports_blocking_tools=False,
+        supports_blocking_tools=True,
         supported_thinking_levels=("none",),
         heartbeat_native=False,
     ),
-    # Gemini 3.8 Live talks to the user; robot task orchestration is delegated
-    # to gemini-4-hydrogen (non-streaming) via the robot_task tool.
-    "gemini-3.8-live+hydrogen": ModelSpec(
-        name="gemini-3.8-live+hydrogen",
+    # Gemini 4 Live (fast Talker-only mode) talks to the user; robot task
+    # orchestration is delegated to gemini-4-hydrogen via robot_task.
+    "gemini-4-live+hydrogen": ModelSpec(
+        name="gemini-4-live+hydrogen",
         thinking_level="none",
         supports_thinking=False,
-        supports_blocking_tools=False,
+        supports_blocking_tools=True,
         supported_thinking_levels=("none",),
         heartbeat_native=False,
     ),
@@ -218,14 +219,40 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
     ),
 }
 
+# Legacy model specs kept out of KNOWN_MODELS (not shown in /api/server_defaults)
+# so custom-model users typing an older 3.8 Live ID still avoid 1007 errors.
+_LEGACY_MODEL_SPECS: dict[str, ModelSpec] = {
+    "gemini-3.8-live": ModelSpec(
+        name="gemini-3.8-live",
+        thinking_level="none",
+        supports_thinking=False,        # 1007: Thinking level is not supported
+        supports_blocking_tools=False,  # 1007: BLOCKING function calls not supported
+        supported_thinking_levels=("none",),
+        heartbeat_native=False,
+    ),
+    "gemini-3.8-live-extended-thinking": ModelSpec(
+        name="gemini-3.8-live-extended-thinking",
+        thinking_level="low",
+        supports_blocking_tools=False,  # 1007: BLOCKING function calls not supported
+        heartbeat_native=False,
+    ),
+}
+
 # Fallback spec for unknown models.
 DEFAULT_MODEL_SPEC = ModelSpec(name="default", thinking_level=DEFAULT_THINKING_LEVEL)
 
 
+def model_spec_for(model_name: str) -> ModelSpec:
+  """Look up the ModelSpec for a (possibly ``models/``-prefixed) model name."""
+  norm = (model_name or "").removeprefix("models/")
+  return KNOWN_MODELS.get(
+      norm, _LEGACY_MODEL_SPECS.get(norm, DEFAULT_MODEL_SPEC)
+  )
+
+
 def clamp_thinking_level(model_name: str, requested: str | None) -> str:
   """Return a valid thinking level for ``model_name`` (never triggers HTTP 400)."""
-  norm = (model_name or "").removeprefix("models/")
-  spec = KNOWN_MODELS.get(norm, DEFAULT_MODEL_SPEC)
+  spec = model_spec_for(model_name)
   if not spec.supports_thinking:
     return "none"
   candidate = (requested or spec.thinking_level or DEFAULT_THINKING_LEVEL).lower()
@@ -234,6 +261,34 @@ def clamp_thinking_level(model_name: str, requested: str | None) -> str:
   if candidate == "xhigh" and "high" in spec.supported_thinking_levels:
     return "high"
   return spec.thinking_level
+
+
+def uses_thinker_talker(
+    model_name: str, thinking_level: str | None = None
+) -> bool:
+  """Return True when the Live session runs in split Thinker-Talker mode.
+
+  Gemini 4 Live dynamically switches to its Rev26 Talker + Hydrogen v5s
+  Thinker backend when ``thinking_level`` is LOW, MEDIUM, or HIGH, whereas
+  ``none`` / ``minimal`` run Talker-only fast mode. Legacy
+  ``gemini-3.8-live-extended-thinking`` always uses Thinker-Talker.
+  """
+  norm = (model_name or "").removeprefix("models/").lower()
+  if "extended-thinking" in norm:
+    return True
+  if norm == "gemini-4-live":
+    resolved = clamp_thinking_level(norm, thinking_level)
+    return resolved in ("low", "medium", "high")
+  return False
+
+
+def supports_blocking_tools_for(
+    model_name: str, thinking_level: str | None = None
+) -> bool:
+  """Return whether ``model_name`` accepts BLOCKING tools & response scheduling."""
+  if uses_thinker_talker(model_name, thinking_level):
+    return False
+  return model_spec_for(model_name).supports_blocking_tools
 
 
 def build_rest_thinking_config(
@@ -246,7 +301,7 @@ def build_rest_thinking_config(
   thinkingLevel and only emits thinkingBudget=0 for ER models that accept it.
   """
   norm = (model_name or "").removeprefix("models/").lower()
-  spec = KNOWN_MODELS.get(norm, DEFAULT_MODEL_SPEC)
+  spec = model_spec_for(norm)
   if not spec.supports_thinking:
     return None
   level = clamp_thinking_level(norm, thinking_level)

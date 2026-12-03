@@ -294,8 +294,8 @@ class VertexLiveApiClient:
 
 # Models served from Gemini Enterprise Agent Platform / Vertex AI (OAuth).
 # Everything else stays on the Gemini Developer API (API key).
-# gemini-3.8-live-extended-thinking is not a Vertex publisher model and Vertex
-# rejects custom thinking levels on gemini-3.8-live unless allowlisted.
+# gemini-4-live is currently served on the Gemini Developer API (AI Studio)
+# and not yet published as a Vertex publisher model.
 # If a Vertex Live model rejects setup (e.g. project not yet allowlisted for a
 # preview Live model), disable_vertex_live() switches it to AI Studio for the
 # remainder of the process.
@@ -323,8 +323,8 @@ CASCADE_MODELS = frozenset({
 # Composite modes: "<live model>+<tag>" = the Live model talks to the user and
 # delegates robot task orchestration to a non-streaming model used as a tool.
 ORCHESTRATED_MODELS: dict[str, tuple[str, str]] = {
-    "gemini-3.8-live+er2": ("gemini-3.8-live", "gemini-robotics-er-2-preview"),
-    "gemini-3.8-live+hydrogen": ("gemini-3.8-live", "gemini-4-hydrogen"),
+    "gemini-4-live+er2": ("gemini-4-live", "gemini-robotics-er-2-preview"),
+    "gemini-4-live+hydrogen": ("gemini-4-live", "gemini-4-hydrogen"),
 }
 
 

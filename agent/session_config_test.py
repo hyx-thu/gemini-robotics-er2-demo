@@ -40,9 +40,14 @@ class ThinkingLevelResolutionTest(unittest.TestCase):
       with self.subTest(model=model):
         self.assertEqual("low", server.resolve_thinking_level(model))
 
-  def test_gemini_live_defaults_to_no_thinking(self):
-    """gemini-3.8-live is latency-optimised: thinking disabled by default."""
-    self.assertEqual("none", server.resolve_thinking_level("gemini-3.8-live"))
+  def test_gemini_4_live_defaults_to_low_thinking(self):
+    """gemini-4-live defaults to 'low' (Hydrogen Thinker-Talker) and allows none/minimal."""
+    self.assertEqual("low", server.resolve_thinking_level("gemini-4-live"))
+    self.assertEqual("none", server.resolve_thinking_level("gemini-4-live", "none"))
+    self.assertEqual("minimal", server.resolve_thinking_level("gemini-4-live", "minimal"))
+    self.assertEqual("high", server.resolve_thinking_level("gemini-4-live", "xhigh"))
+    self.assertEqual("none", server.resolve_thinking_level("gemini-4-live+er2"))
+    self.assertEqual("none", server.resolve_thinking_level("gemini-4-live+hydrogen"))
 
   def test_every_ui_level_is_accepted_as_override(self):
     """Every option in the UI dropdown must round-trip through resolution."""
@@ -79,16 +84,17 @@ class ThinkingSupportGuardTest(unittest.TestCase):
   """Models that reject thinkingConfig must always resolve to 'none'."""
 
   def test_unsupported_model_ignores_override(self):
-    for override in (None, "none", "low", "high"):
-      with self.subTest(override=override):
-        self.assertEqual(
-            "none",
-            server.resolve_thinking_level("gemini-3.8-live", override),
-        )
-        self.assertEqual(
-            "none",
-            server.resolve_thinking_level("models/gemini-3.8-live", override),
-        )
+    for model in ("gemini-4-live+er2", "gemini-4-live+hydrogen", "gemini-3.8-live"):
+      for override in (None, "none", "low", "high"):
+        with self.subTest(model=model, override=override):
+          self.assertEqual(
+              "none",
+              server.resolve_thinking_level(model, override),
+          )
+          self.assertEqual(
+              "none",
+              server.resolve_thinking_level(f"models/{model}", override),
+          )
 
   def test_supported_model_honours_override(self):
     self.assertEqual(
@@ -110,10 +116,13 @@ class ModelCapabilityTest(unittest.TestCase):
         ),
     )
     self.assertEqual(
+        "AUDIO", server.resolve_response_modality("gemini-4-live", "AUDIO")
+    )
+    self.assertEqual(
         "AUDIO", server.resolve_response_modality("gemini-3.8-live", "AUDIO")
     )
 
-  def test_blocking_behavior_stripped_for_3_8_live(self):
+  def test_gemini_4_live_mode_switching_and_legacy_behavior(self):
     import asyncio
     import session_manager
 
@@ -126,16 +135,18 @@ class ModelCapabilityTest(unittest.TestCase):
 
     tool = {"functionDeclarations": [
         {"name": "drive", "behavior": "BLOCKING", "parameters": {}},
-        {"name": "ack", "parameters": {}},
+        {"name": "ack", "behavior": "NON_BLOCKING", "parameters": {}},
     ]}
 
-    async def setup_for(model):
-      spec = server.model_spec_for(model)
+    async def setup_for(model, thinking_level=None):
+      resolved_level = server.resolve_thinking_level(model, thinking_level)
       sm = session_manager.SessionManager.__new__(session_manager.SessionManager)
       sm.model = model
       sm.tools = [tool]
-      sm.supports_blocking_tools = spec.supports_blocking_tools
-      sm.thinking_level = "none"
+      sm.supports_blocking_tools = session_config.supports_blocking_tools_for(
+          model, resolved_level
+      )
+      sm.thinking_level = resolved_level
       sm.system_instruction = "si"
       sm.developer_instruction = ""
       sm.response_modality = server.resolve_response_modality(model, "AUDIO")
@@ -144,6 +155,32 @@ class ModelCapabilityTest(unittest.TestCase):
       await sm._send_setup()  # pylint: disable=protected-access
       return sm.stream.sent[0]["setup"]
 
+    # Gemini 4 Live fast mode (none / minimal): Talker-only, preserves BLOCKING/NON_BLOCKING.
+    g4_none = asyncio.run(setup_for("models/gemini-4-live", "none"))
+    self.assertFalse(session_config.uses_thinker_talker("models/gemini-4-live", "none"))
+    self.assertTrue(session_config.supports_blocking_tools_for("models/gemini-4-live", "none"))
+    self.assertNotIn("thinkingConfig", g4_none["generationConfig"])
+    self.assertEqual("BLOCKING", g4_none["tools"][0]["functionDeclarations"][0]["behavior"])
+    self.assertEqual("NON_BLOCKING", g4_none["tools"][0]["functionDeclarations"][1]["behavior"])
+
+    g4_min = asyncio.run(setup_for("models/gemini-4-live", "minimal"))
+    self.assertFalse(session_config.uses_thinker_talker("models/gemini-4-live", "minimal"))
+    self.assertEqual({"thinkingLevel": "MINIMAL"}, g4_min["generationConfig"]["thinkingConfig"])
+    self.assertEqual("BLOCKING", g4_min["tools"][0]["functionDeclarations"][0]["behavior"])
+
+    # Gemini 4 Live deeper thinking (low/medium/high): Hydrogen Thinker-Talker -> all NON_BLOCKING.
+    for lvl in ("low", "medium", "high"):
+      g4_think = asyncio.run(setup_for("models/gemini-4-live", lvl))
+      self.assertTrue(session_config.uses_thinker_talker("models/gemini-4-live", lvl))
+      self.assertFalse(session_config.supports_blocking_tools_for("models/gemini-4-live", lvl))
+      self.assertEqual(
+          {"thinkingLevel": lvl.upper(), "includeThoughts": True},
+          g4_think["generationConfig"]["thinkingConfig"],
+      )
+      decls = g4_think["tools"][0]["functionDeclarations"]
+      self.assertTrue(all(d.get("behavior") == "NON_BLOCKING" for d in decls))
+
+    # Legacy 3.8 Live specs still remain safe if passed via custom model input.
     for model in ("gemini-3.8-live", "gemini-3.8-live-extended-thinking"):
       with self.subTest(model=model):
         setup = asyncio.run(setup_for(model))
@@ -324,19 +361,30 @@ class ModelCapabilityTest(unittest.TestCase):
     from model import live_api_client
     from model import vertex_rest
 
-    # 1. Registry & routing: standalone cascade + composite Live+Hydrogen.
+    # 1. Registry & routing: standalone cascade + composite Gemini 4 Live+Hydrogen / +ER2.
+    self.assertIn("gemini-4-live", session_config.KNOWN_MODELS)
     self.assertIn("gemini-4-hydrogen", session_config.KNOWN_MODELS)
-    self.assertIn("gemini-3.8-live+hydrogen", session_config.KNOWN_MODELS)
+    self.assertIn("gemini-4-live+er2", session_config.KNOWN_MODELS)
+    self.assertIn("gemini-4-live+hydrogen", session_config.KNOWN_MODELS)
     self.assertIn("gemini-4-hydrogen", vertex_rest.VERTEX_REST_MODELS)
     self.assertIn("gemini-4-hydrogen", live_api_client.CASCADE_MODELS)
     self.assertEqual(
         "gemini-4-hydrogen",
-        live_api_client.orchestrator_model("models/gemini-3.8-live+hydrogen"),
+        live_api_client.orchestrator_model("models/gemini-4-live+hydrogen"),
     )
     self.assertEqual(
-        "gemini-3.8-live",
-        live_api_client.wire_model("models/gemini-3.8-live+hydrogen"),
+        "gemini-4-live",
+        live_api_client.wire_model("models/gemini-4-live+hydrogen"),
     )
+    self.assertEqual(
+        "gemini-robotics-er-2-preview",
+        live_api_client.orchestrator_model("models/gemini-4-live+er2"),
+    )
+    self.assertEqual(
+        "gemini-4-live",
+        live_api_client.wire_model("models/gemini-4-live+er2"),
+    )
+    self.assertFalse(live_api_client.uses_vertex("models/gemini-4-live"))
 
     # 2. Vertex-first global endpoint for gemini-4-hydrogen.
     with mock.patch.dict(
@@ -397,18 +445,27 @@ class ModelCapabilityTest(unittest.TestCase):
     self.assertEqual("Hydrogen", orch._tag)  # pylint: disable=protected-access
     self.assertEqual("hydrogen", orch._agent_id)  # pylint: disable=protected-access
 
-    # 5. /api/server_defaults exposes Hydrogen + supported thinking levels.
+    # 5. /api/server_defaults exposes Gemini 4 Live, Hydrogen + supported thinking levels.
     app = server.create_app(server.ServerConfig(api_key="test-key"))
     client = testclient.TestClient(app)
     defs = client.get("/api/server_defaults").json()
+    self.assertIn("gemini-4-live", defs["models"])
     self.assertIn("gemini-4-hydrogen", defs["models"])
-    self.assertIn("gemini-3.8-live+hydrogen", defs["models"])
+    self.assertIn("gemini-4-live+er2", defs["models"])
+    self.assertIn("gemini-4-live+hydrogen", defs["models"])
+    self.assertNotIn("gemini-3.8-live", defs["models"])
+    self.assertNotIn("gemini-3.8-live-extended-thinking", defs["models"])
+    self.assertEqual(
+        ["none", "minimal", "low", "medium", "high"],
+        defs["thinking"]["gemini-4-live"]["levels"],
+    )
     self.assertEqual(
         ["low", "medium", "high", "xhigh"],
         defs["thinking"]["gemini-4-hydrogen"]["levels"],
     )
     self.assertEqual("TEXT", server.resolve_response_modality("models/gemini-4-hydrogen", "AUDIO"))
-    self.assertEqual("AUDIO", server.resolve_response_modality("models/gemini-3.8-live+hydrogen", "AUDIO"))
+    self.assertEqual("AUDIO", server.resolve_response_modality("models/gemini-4-live", "AUDIO"))
+    self.assertEqual("AUDIO", server.resolve_response_modality("models/gemini-4-live+hydrogen", "AUDIO"))
 
   def test_legacy_heartbeat_loop_respects_idle_skip_and_native_audio_generation(self):
     import os
@@ -501,12 +558,15 @@ class ModelCapabilityTest(unittest.TestCase):
         {"functionDeclarations": [grounding_tools.get_current_location_tool()]}
     ]
 
-    async def build_setup(model):
+    async def build_setup(model, thinking_level=None):
+      resolved_level = server.resolve_thinking_level(model, thinking_level)
       sm = session_manager.SessionManager.__new__(session_manager.SessionManager)
       sm.model = model
       sm.tools = sample_tools
-      sm.supports_blocking_tools = False
-      sm.thinking_level = "low" if "extended-thinking" in model else "none"
+      sm.supports_blocking_tools = session_config.supports_blocking_tools_for(
+          model, resolved_level
+      )
+      sm.thinking_level = resolved_level
       sm.system_instruction = "si"
       sm.developer_instruction = "di"
       sm.response_modality = "AUDIO"
@@ -517,9 +577,13 @@ class ModelCapabilityTest(unittest.TestCase):
       await sm._send_setup()  # pylint: disable=protected-access
       return sm.stream.sent[0]["setup"]
 
-    ext_setup = asyncio.run(build_setup("models/gemini-3.8-live-extended-thinking"))
+    ext_setup = asyncio.run(build_setup("models/gemini-4-live", "low"))
     ext_decl = ext_setup["tools"][0]["functionDeclarations"][0]
     self.assertEqual("NON_BLOCKING", ext_decl["behavior"])
+
+    fast_setup = asyncio.run(build_setup("models/gemini-4-live", "none"))
+    fast_decl = fast_setup["tools"][0]["functionDeclarations"][0]
+    self.assertEqual("BLOCKING", fast_decl["behavior"])
 
     plain_setup = asyncio.run(build_setup("models/gemini-3.8-live"))
     plain_decl = plain_setup["tools"][0]["functionDeclarations"][0]

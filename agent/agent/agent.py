@@ -45,7 +45,7 @@ def native_audio_addendum() -> str:
 
 
 def extended_thinking_audio_addendum() -> str:
-  """Talker-Thinker orchestration addendum for gemini-3.8-live-extended-thinking."""
+  """Talker-Thinker orchestration addendum for Gemini 4 Live deeper thinking."""
   return (
       "# Extended Thinking (Talker-Thinker) Orchestration Rules\n"
       "You are running in a split Talker (fast voice frontend) + Thinker"

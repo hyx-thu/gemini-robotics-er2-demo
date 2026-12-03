@@ -46,21 +46,34 @@ const ENDPOINT_MODELS = {
     { model: 'models/gemini-robotics-er-2-preview', label: 'models/gemini-robotics-er-2-preview (Gemini Platform)', modality: 'TEXT', textOnly: true },
     // Cascade: Gemini ASR -> gemini-4-hydrogen (Vertex AI global generateContent) -> server TTS.
     { model: 'models/gemini-4-hydrogen', label: 'models/gemini-4-hydrogen (Gemini Platform · ASR + TTS)', modality: 'TEXT', textOnly: true },
-    { model: 'models/gemini-3.8-live', label: 'models/gemini-3.8-live', modality: 'AUDIO', textOnly: false },
-    { model: 'models/gemini-3.8-live-extended-thinking', label: 'models/gemini-3.8-live-extended-thinking', modality: 'AUDIO', textOnly: false },
+    // Unified Gemini 4 Live: NONE/MINIMAL = fast Talker-only; LOW/MEDIUM/HIGH = Hydrogen Thinker-Talker.
+    { model: 'models/gemini-4-live', label: 'models/gemini-4-live (Fast / Hydrogen Thinking)', modality: 'AUDIO', textOnly: false },
     // Cascade: Gemini ASR -> gemini-4-argon (generateContent) -> server TTS.
     { model: 'models/gemini-4-argon', label: 'gemini-4-argon (ASR + TTS cascade)', modality: 'TEXT', textOnly: true },
-    // Gemini 3.8 Live for voice + light tools; ER2 or Hydrogen (non-streaming) plans robot tasks.
-    { model: 'models/gemini-3.8-live+er2', label: 'gemini-3.8-live + ER2 planner (Gemini Platform)', modality: 'AUDIO', textOnly: false },
-    { model: 'models/gemini-3.8-live+hydrogen', label: 'gemini-3.8-live + Hydrogen planner (Gemini Platform)', modality: 'AUDIO', textOnly: false }
+    // Gemini 4 Live (fast Talker-only) for voice + light tools; ER2 or Hydrogen plans robot tasks.
+    { model: 'models/gemini-4-live+er2', label: 'gemini-4-live + ER2 planner (Live API + Gemini Platform)', modality: 'AUDIO', textOnly: false },
+    { model: 'models/gemini-4-live+hydrogen', label: 'gemini-4-live + Hydrogen planner (Live API + Gemini Platform)', modality: 'AUDIO', textOnly: false }
   ]
+};
+
+const LEGACY_MODEL_MIGRATIONS = {
+  'models/gemini-3.8-live': 'models/gemini-4-live',
+  'models/gemini-3.8-live-extended-thinking': 'models/gemini-4-live',
+  'models/gemini-3.8-live+er2': 'models/gemini-4-live+er2',
+  'models/gemini-3.8-live+hydrogen': 'models/gemini-4-live+hydrogen',
 };
 
 let selectedEndpointType =
   localStorage.getItem('lite_endpoint_type') || 'gemini_live_api';
 
+let _storedModel = localStorage.getItem('lite_model');
+if (_storedModel && LEGACY_MODEL_MIGRATIONS[_storedModel]) {
+  _storedModel = LEGACY_MODEL_MIGRATIONS[_storedModel];
+  localStorage.setItem('lite_model', _storedModel);
+}
+
 let selectedModel =
-  localStorage.getItem('lite_model') ||
+  _storedModel ||
   ENDPOINT_MODELS[selectedEndpointType][0].model;
 
 let selectedAudioEnabled = localStorage.getItem('lite_audio_enabled') !==
@@ -282,10 +295,15 @@ function syncThinkingLevelForModel(model) {
       sel.title = '';
       sel.value = pendingThinkingLevel(model);
       if (help) {
+        const key = modelKey(model);
         const restricted = !allowed.includes('none') || allowed.includes('xhigh');
-        help.textContent = restricted
-          ? `Supported levels for ${modelKey(model)}: ${allowed.map(l => l.toUpperCase()).join(' / ')}. Saved immediately; takes effect on the next Connect.`
-          : 'Controls how much the model thinks before responding. Saved immediately; takes effect on the next Connect.';
+        if (key === 'gemini-4-live') {
+          help.textContent = 'NONE / MINIMAL = Fast voice mode (Talker-only, lowest latency); LOW / MEDIUM / HIGH = Deeper thinking mode (Hydrogen Thinker-Talker). Saved immediately; takes effect on the next Connect.';
+        } else {
+          help.textContent = restricted
+            ? `Supported levels for ${key}: ${allowed.map(l => l.toUpperCase()).join(' / ')}. Saved immediately; takes effect on the next Connect.`
+            : 'Controls how much the model thinks before responding. Saved immediately; takes effect on the next Connect.';
+        }
       }
     }
   }

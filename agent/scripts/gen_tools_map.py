@@ -106,7 +106,7 @@ text((bus_x + mx) / 2, mid - 8, 'Live API', 'fc-lbl', 'middle')
 box(mx, my, mw, mh, 'fc-box fc-model')
 text(mx + mw / 2, my + 20, 'MODEL', 'fc-col', 'middle')
 text(mx + mw / 2, my + 50, 'Gemini for Robotics', 'fc-big', 'middle')
-text(mx + mw / 2, my + 72, 'ER 2 · Hydrogen · 3.8 Live', 'fc-s', 'middle')
+text(mx + mw / 2, my + 72, 'ER 2 · Hydrogen · 4 Live', 'fc-s', 'middle')
 text(mx + mw / 2, my + 94, 'reason · plan · locate in image', 'fc-s', 'middle')
 
 # Output above the model.

@@ -21,6 +21,7 @@ import httpx
 
 from core import action_watchdog
 from core import event_bus
+import session_config
 from tool import grounding_tools
 from tool import scenario_rag
 
@@ -889,9 +890,16 @@ class ToolCallHandler:
       }
       if func_name in event_bus.IDLE_TOOL_NAMES:
         # v1beta FunctionResponse.scheduling (top level) is what the Live
-        # API honours; omit for models that reject function response scheduling
-        # with WebSocket 1007 (e.g. gemini-3.8-live-extended-thinking).
-        if getattr(self._session_manager, "supports_blocking_tools", True):
+        # API honours; omit for Thinker-Talker / non-blocking-only sessions
+        # that reject function response scheduling with WebSocket 1007
+        # (e.g. gemini-4-live in LOW/MEDIUM/HIGH, gemini-3.8-live-extended-thinking).
+        sm = self._session_manager
+        allow_scheduling = getattr(sm, "supports_blocking_tools", True) and not (
+            session_config.uses_thinker_talker(
+                getattr(sm, "model", ""), getattr(sm, "thinking_level", None)
+            )
+        )
+        if allow_scheduling:
           function_response["scheduling"] = "SILENT"
           result_dict.setdefault("scheduling", "SILENT")
       else:

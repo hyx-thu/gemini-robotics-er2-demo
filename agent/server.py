@@ -217,10 +217,7 @@ def _strip_text_only_comms_rules(
 # ---------------------------------------------------------------------------
 def model_spec_for(model_name: str) -> session_config.ModelSpec:
   """Look up the ModelSpec for a (possibly "models/"-prefixed) model name."""
-  normalized = model_name.removeprefix("models/")
-  return session_config.KNOWN_MODELS.get(
-      normalized, session_config.DEFAULT_MODEL_SPEC
-  )
+  return session_config.model_spec_for(model_name)
 
 
 def resolve_response_modality(model_name: str, requested: str) -> str:
@@ -752,6 +749,11 @@ async def api_agent_config(
         else f"{loc}-aiplatform.googleapis.com"
     )
     service_address = f"{host} (Gemini Platform / Vertex AI · OAuth)"
+  elif orch_model and vertex_rest.uses_vertex(orch_model):
+    service_address = (
+        f"generativelanguage.googleapis.com (Developer API · key) + "
+        f"aiplatform.googleapis.com/{orch_model} (Gemini Platform / Vertex AI · OAuth)"
+    )
   else:
     service_address = "generativelanguage.googleapis.com (Developer API · key)"
 
@@ -896,7 +898,7 @@ async def websocket_endpoint(
     if custom_di_override:
       agent.developer_instruction = custom_di_override
 
-    # Native-speech models (3.8-live family) talk directly; the DI's
+    # Native-speech models (Gemini 4 Live family) talk directly; the DI's
     # "always use send_message / never reply with audio" rules were written
     # for text-only ER + our TTS, so override just the comms channel rules.
     modality = resolve_response_modality(
@@ -922,7 +924,9 @@ async def websocket_endpoint(
           affective_dialog=resolved_affective_dialog,
       ).rstrip()
       audio_parts = [stripped_di, agent_lib.native_audio_addendum()]
-      if "extended-thinking" in resolved_model.lower():
+      if session_config.uses_thinker_talker(
+          resolved_model, resolved_thinking_level
+      ):
         audio_parts.append(agent_lib.extended_thinking_audio_addendum())
       if resolved_affective_dialog:
         audio_parts.append(agent_lib.affective_audio_addendum())
@@ -1041,7 +1045,9 @@ async def websocket_endpoint(
         enable_send_message_to_user=config.enable_send_message_to_user,
         endpoint_type=session_cfg.endpoint_type,
         thinking_level=resolved_thinking_level,
-        supports_blocking_tools=spec.supports_blocking_tools,
+        supports_blocking_tools=session_config.supports_blocking_tools_for(
+            resolved_model, resolved_thinking_level
+        ),
         heartbeat_only_when_task_active=not spec.heartbeat_native,
         er_orchestrator_config=er_orchestrator_config,
         voice_name=resolved_voice_name,

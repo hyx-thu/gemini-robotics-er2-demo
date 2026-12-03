@@ -982,30 +982,34 @@ class SessionManager:
     # to disable thinking. Gemini 4 models (Hydrogen, Argon) reject
     # thinkingBudget=0 with HTTP 400 and always use thinkingLevel instead.
     if self.thinking_level and self.thinking_level != "none":
-      setup_dict["setup"]["generationConfig"]["thinkingConfig"] = {
+      thinking_cfg: dict[str, Any] = {
           "thinkingLevel": self.thinking_level.upper(),
-          "includeThoughts": True,
       }
+      if self.thinking_level.lower() != "minimal":
+        thinking_cfg["includeThoughts"] = True
+      setup_dict["setup"]["generationConfig"]["thinkingConfig"] = thinking_cfg
     elif self.thinking_level == "none" and "robotics" in model_name:
       setup_dict["setup"]["generationConfig"]["thinkingConfig"] = {
           "thinkingBudget": 0,
       }
 
-    # Add tools. For models that reject "behavior": "BLOCKING" (1007):
-    # - gemini-3.8-live-extended-thinking requires explicit NON_BLOCKING on
-    #   function declarations so its Thinker-Talker orchestrator routes tools
-    #   asynchronously without stalling the Talker.
-    # - Other non-blocking-only Live models (e.g. gemini-3.8-live) omit the
-    #   field. self.tools stays untouched so ToolCallHandler keeps its
-    #   client-side execution semantics.
-    use_non_blocking = (
-        not self.supports_blocking_tools
-        and "extended-thinking" in model_name.lower()
+    # Add tools. Wire behavior depends on both model and thinking level:
+    # - Thinker-Talker sessions (gemini-4-live with LOW/MEDIUM/HIGH, or legacy
+    #   gemini-3.8-live-extended-thinking) REQUIRE explicit NON_BLOCKING on all
+    #   function declarations so the background Thinker routes tools
+    #   asynchronously without stalling the Talker (BLOCKING -> 1007).
+    # - Models supporting BLOCKING tools (ER streaming, gemini-4-live in fast
+    #   none/minimal mode) preserve tool declarations as-is.
+    # - Legacy non-blocking-only Live models (gemini-3.8-live) omit the field.
+    # self.tools stays untouched so ToolCallHandler keeps client-side semantics.
+    use_thinker_talker = session_config.uses_thinker_talker(
+        model_name, self.thinking_level
     )
+    allow_blocking = self.supports_blocking_tools and not use_thinker_talker
     for tool in self.tools:
-      if self.supports_blocking_tools:
+      if allow_blocking:
         wire_tool = tool
-      elif use_non_blocking:
+      elif use_thinker_talker:
         wire_tool = _set_tool_behavior_non_blocking(tool)
       else:
         wire_tool = _strip_tool_behavior(tool)

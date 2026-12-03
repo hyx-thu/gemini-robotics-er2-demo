@@ -1,6 +1,6 @@
 """ER2 robot-task orchestrator for the composite "Live + ER2" mode.
 
-Gemini 3.8 Live talks to the user and keeps the light tools; when the user
+Gemini 4 Live talks to the user and keeps the light tools; when the user
 asks for a physical task it calls ``robot_task(instruction)``. This class then
 runs Gemini Robotics-ER 2 (non-streaming, generateContent) as the robot's
 planner/executor:
