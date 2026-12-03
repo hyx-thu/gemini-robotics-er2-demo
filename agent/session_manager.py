@@ -20,6 +20,7 @@ from core import event_bus
 from core import observation
 from core import tool_call_handler
 from model import live_api_client
+import session_config
 
 
 logger = logging.getLogger(__name__)
@@ -34,17 +35,66 @@ _REAL_EMBODIMENT_ACTION_TOOLS = frozenset({
     "look",
     "drive",
     "navigate",
+    "get_waypoints",
+    "stand",
+    "sit",
+    "make_gesture",
     "stow",
     "wait_for_pick_up",
     "stop",
     "confirm_action",
+    "robot_task",
 })
 
+_INFO_AND_RAG_TOOLS = frozenset({
+    "get_current_location",
+    "google_search",
+    "google_maps_search",
+    "get_place_photos",
+    "search_knowledge_base",
+})
+
+# Physical manipulation / tabletop inspection requests only. Avoid bare single
+# CJK characters ("本", "收", "放", "取", "块", "纸", "移", "球", "把") that
+# falsely match everyday Chinese words like "本人", "收费", "放射科", "取药".
 _ACTION_INTENT_RE = re.compile(
-    r"(把|拿|抓|取|摘|放|夹|移|递|捡|收|扔|打开|合上|笔|本|笔记本|杯|水杯|盒|"
-    r"眼镜|手机|纸|球|块|桌面|桌|工具|调用|试一下|演示|pick|place|grab|put|"
-    r"move|take|bring|lift|drop|detect|look|clip|pen|notebook|cup|mug|"
-    r"glasses|phone|box|block)",
+    r"(把.{1,10}(?:拿|抓|放|移|夹|递|举|提|扔|捡|收|打开|合上|给|取下)|"
+    r"拿起|拿起来|拿一下|拿过来|抓起|抓起来|抓住|抓取|拿取|取下|取下来|取过来|"
+    r"摘下|摘下来|放到|放在|放下|放回|放置|放过去|放旁边|夹住|夹起|夹到|"
+    r"移到|移过去|移动一下|移开|递给|递过来|捡起|捡起来|收拾|收起|收回|收好|"
+    r"扔掉|扔到|打开|合上|笔记本|书本|本子|水杯|杯子|盒子|笔|"
+    r"眼镜|手机|纸巾|纸杯|纸盒|白纸|纸团|小球|红球|蓝球|绿球|乒乓球|网球|"
+    r"方块|积木|木块|色块|桌面|桌上|桌子|机械臂|抓手|夹爪|"
+    r"\b(?:pick|place|grab|put|move|take|bring|lift|drop|detect|look|clip|"
+    r"pen|notebook|cup|mug|glasses|phone|box|block)\b)",
+    re.IGNORECASE,
+)
+
+_NAVIGATION_ONLY_RE = re.compile(
+    r"(\b(take me|guide me|lead me|show me the way|walk me)\b|带我去|领我去|带路)",
+    re.IGNORECASE,
+)
+
+_WAYFINDING_QA_RE = re.compile(
+    r"(\b(where\s+(can|do|should|could|is|are)|which\s+(floor|window|counter|room|wing)|"
+    r"pick(\s+up)?\s+(my\s+|the\s+)?medicine|get\s+my\s+medicine|blood\s+test)\b|"
+    r"在哪|哪里|哪儿|去哪|几楼|哪个窗口|取药|拿药|领药|取号|拿报告|取报告|打报告)",
+    re.IGNORECASE,
+)
+
+_INFO_QA_RE = re.compile(
+    r"(\b(weather|forecast|temperature|location|where\s+am\s+i|nearby|around\s+here|"
+    r"directions|news|search|what\s+time|opening\s+hours|parking|wifi|wi-fi|"
+    r"pharmacy|radiology|registration|billing|payment|hospital|bank)\b|"
+    r"定位|位置|天气|气温|温度|预报|附近|周边|地图|新闻|搜索|查询|查一下|"
+    r"抽血|化验|挂号|缴费|收费|停车|放射科|药房|体检|门诊|急诊|医院|银行|"
+    r"营业时间|几点开门|多少钱|怎么走)",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_REFUSAL_REPLY_RE = re.compile(
+    r"(\b(i\s+cannot|i\s+can't|don't\s+have\s+its\s+location|not\s+in\s+my\s+directory|"
+    r"don't\s+see\s+a\s+.*in\s+my\s+directory)\b|无法为您|无法替您送|目录中没有)",
     re.IGNORECASE,
 )
 
@@ -61,23 +111,46 @@ _UNFULFILLED_ACTION_REPLY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Unambiguous robotic-body refusal / manual-DIY fallback used only when ASR
+# missed the user's manipulation wording (never matches polite concierge replies
+# like "您可以去二楼抽血" or extended-thinking fillers like "好的，我来看一下").
+_EXPLICIT_ARM_REFUSAL_OR_DIY_RE = re.compile(
+    r"(展示的只是一个图像|没有实体|无法替您拿|穿过线圈|将笔.*对准|把笔.*对准|"
+    r"\b(?:you can place|you can clip|i am an ai|i have no physical body|"
+    r"i cannot pick that up)\b)",
+    re.IGNORECASE,
+)
+
 
 def _is_action_request_text(text: str) -> bool:
-  """Return True if user text requests physical manipulation, inspection, or tool use."""
+  """Return True if user text requests physical manipulation or tabletop inspection."""
   cleaned = (text or "").strip()
   if not cleaned or cleaned.startswith("[HEARTBEAT]") or cleaned == "🎤 正在识别语音…":
     return False
   if _CHITCHAT_ONLY_RE.match(cleaned):
     return False
+  if _NAVIGATION_ONLY_RE.search(cleaned):
+    return False
+  if _WAYFINDING_QA_RE.search(cleaned):
+    return False
+  if _INFO_QA_RE.search(cleaned):
+    return False
   return bool(_ACTION_INTENT_RE.search(cleaned))
 
 
-def _is_unfulfilled_action_reply(text: str) -> bool:
+def _is_unfulfilled_action_reply(
+    text: str, *, strict_only: bool = False
+) -> bool:
   """Return True if assistant reply promised to look or gave human DIY instructions without calling tools."""
   cleaned = (text or "").strip()
   if not cleaned:
     return False
-  return bool(_UNFULFILLED_ACTION_REPLY_RE.search(cleaned))
+  pattern = (
+      _EXPLICIT_ARM_REFUSAL_OR_DIY_RE
+      if strict_only
+      else _UNFULFILLED_ACTION_REPLY_RE
+  )
+  return bool(pattern.search(cleaned))
 
 
 # ---- User language tracking (reply-language lock) ---------------------------
@@ -91,30 +164,129 @@ _LANGUAGE_NAMES = {
     "hi": "Hindi (हिन्दी)",
     "th": "Thai (ไทย)",
     "en": "English",
+    "es": "Spanish (Español)",
+    "fr": "French (Français)",
+    "de": "German (Deutsch)",
+    "pt": "Portuguese (Português)",
+    "it": "Italian (Italiano)",
 }
 
-# Function words that are near-unique to each major Latin-script language.
+# Unambiguous short English conversational words / greetings that may contain
+# fewer than 6 Latin letters ("Hi", "Hey", "Hello", "Yes", "Help", "Stop").
+# Bare "ok" is intentionally omitted because speakers of all languages say "OK".
+_EN_SHORT_WORDS_RE = re.compile(
+    r"\b(hello|hi|hey|yes|yeah|yep|nope|okay|sure|thanks|thank|"
+    r"please|sorry|help|stop|english|morning|afternoon|evening|bye|goodbye)\b",
+    re.IGNORECASE,
+)
+
+# Function & high-frequency conversational words near-unique to each major
+# Latin-script language. Non-English patterns MUST exclude words shared with
+# everyday English ("a", "as", "o", "die", "in", "an", "on", "or", "me", "no",
+# "come") so normal English sentences never match Portuguese/German/French/etc.
 _LATIN_LANG_MARKERS = {
-    "en": r"\b(the|and|is|are|you|with|this|that|have|will|can|please|it's|i'm)\b",
-    "de": r"\b(und|ist|nicht|das|die|der|ich|sie|wir|ein|eine|mit|für|auf|können|bitte)\b|[äöüß]",
-    "es": r"\b(el|la|los|las|es|está|para|con|por|una|uno|puedo|gracias|aquí|qué)\b|[ñ¿¡]",
-    "fr": r"\b(le|la|les|est|pour|avec|une|vous|nous|je|c'est|merci|voici)\b|[àâçéèêëîïôûùüÿœ]",
-    "pt": r"\b(o|a|os|as|é|para|com|uma|você|não|obrigado|aqui|está)\b|[ãõç]",
-    "it": r"\b(il|lo|gli|le|è|per|con|una|sono|questo|grazie|ecco)\b",
+    "en": (
+        r"\b("
+        r"the|an|and|or|but|if|because|about|into|from|with|without|for|of|to|"
+        r"at|by|up|out|off|over|under|again|here|there|now|today|"
+        r"i|i'm|i'd|i'll|i've|my|mine|myself|you|you're|your|yours|"
+        r"we|we're|our|us|they|them|their|he|him|his|she|her|it|it's|its|"
+        r"what|what's|where|where's|when|who|whom|whose|why|how|which|"
+        r"this|that|these|those|"
+        r"am|is|isn't|are|aren't|was|wasn't|were|be|been|being|"
+        r"do|does|doesn't|did|didn't|don't|have|has|had|haven't|"
+        r"will|won't|would|can|can't|cannot|could|should|shall|may|might|must|"
+        r"please|thank|thanks|hello|hi|hey|good|morning|afternoon|evening|"
+        r"yes|yeah|okay|sure|sorry|excuse|help|need|want|get|got|go|going|"
+        r"take|put|pick|place|look|see|show|tell|speak|talk|english|chinese|"
+        r"room|floor|window|counter|appointment|doctor|hospital|bank|pay|bill|cold"
+        r")\b"
+    ),
+    "de": (
+        r"\b(und|ist|nicht|das|der|dem|des|ein|eine|einen|einem|"
+        r"ich|du|sie|wir|ihr|mir|mich|dir|dich|sich|"
+        r"habe|haben|werde|werden|sind|mit|für|auf|aus|nach|bei|oder|aber|"
+        r"wenn|weil|können|kann|muss|bitte|danke|hallo|guten|jetzt|hier|"
+        r"wo|wie|warum)\b|[äöüß]"
+    ),
+    "es": (
+        r"\b(el|la|los|las|del|al|es|está|están|estoy|somos|para|con|por|"
+        r"una|uno|unas|unos|pero|como|cómo|dónde|qué|cuál|quién|cuándo|"
+        r"puedo|puede|quiero|necesito|tengo|tiene|vamos|voy|ahora|"
+        r"usted|ustedes|nosotros|gracias|hola|buenos|buenas|aquí)\b|[ñ¿¡]"
+    ),
+    "fr": (
+        r"\b(le|la|les|des|du|au|aux|est|sont|suis|sommes|êtes|pour|avec|"
+        r"dans|sur|chez|une|mais|ou|donc|comme|vous|nous|je|tu|ils|elles|"
+        r"ce|cet|cette|ces|c'est|j'ai|qu'il|n'est|ne|pas|très|bien|"
+        r"merci|bonjour|bonsoir|voici|voilà|où|comment|quel|quelle|"
+        r"puis|veux|besoin)\b|[àâçéèêëîïôûùüÿœ]"
+    ),
+    "pt": (
+        r"\b(é|você|vocês|não|sim|obrigado|obrigada|estou|está|estão|"
+        r"somos|são|para|com|pelo|pela|pelos|pelas|uma|uns|umas|"
+        r"isso|isto|aquilo|aqui|onde|qual|quais|como|quando|"
+        r"posso|pode|preciso|quero|tenho|tem|vamos|vou|muito|"
+        r"bom|boa|tarde|noite|atendimento|dirija)\b|[ãõ]"
+    ),
+    "it": (
+        r"\b(il|lo|gli|le|nel|nella|della|dello|dei|degli|delle|è|"
+        r"sono|siamo|siete|per|con|una|uno|questo|questa|questi|queste|"
+        r"quello|quella|anche|molto|grazie|ciao|buongiorno|buonasera|"
+        r"ecco|dove|quale|quando|posso|vorrei|bisogno|favore)\b"
+    ),
 }
+
+
+# Non-lexical vocal breath / hesitation sounds that ASR often emits at the
+# start of an utterance ("Uh..." transcribed as "啊。" before pure English, or
+# "嗯..." transcribed as "Hmm" / "Um" before Chinese). Stripped before language
+# classification so isolated vocal fillers return None and never flip an active
+# language lock.
+_CJK_FILLER_CHARS_RE = re.compile(r"[啊嗯呃哦噢唉唔欸]+")
+_LATIN_FILLER_WORDS_RE = re.compile(
+    r"\b(?:uh+|um+|er+|ah+|eh+|hmm+|mm+)\b",
+    re.IGNORECASE,
+)
 
 
 def detect_language(text: str) -> str | None:
   """Best-effort language code from script / function words; None if unknown."""
-  s = (text or "").strip()
+  raw = (text or "").strip()
+  if not raw:
+    return None
+  s = _CJK_FILLER_CHARS_RE.sub(" ", raw)
+  s = _LATIN_FILLER_WORDS_RE.sub(" ", s).strip()
   if not s:
     return None
-  if re.search(r"[\u3040-\u30ff]", s):
+
+  latin_words = re.findall(r"[A-Za-zÀ-ÿ']{2,}", s)
+  latin_word_count = len(latin_words)
+  lower = s.lower()
+  en_hits = len(re.findall(_LATIN_LANG_MARKERS["en"], lower))
+
+  kana_count = len(re.findall(r"[\u3040-\u30ff]", s))
+  if kana_count > 0 and not (
+      latin_word_count >= 4 and en_hits >= 3 and latin_word_count >= kana_count * 3
+  ):
     return "ja"
-  if re.search(r"[\uac00-\ud7af]", s):
+  hangul_count = len(re.findall(r"[\uac00-\ud7af]", s))
+  if hangul_count > 0 and not (
+      latin_word_count >= 4 and en_hits >= 3 and latin_word_count >= hangul_count * 3
+  ):
     return "ko"
-  if re.search(r"[\u4e00-\u9fff]", s):
-    return "zh"
+  cjk_count = len(re.findall(r"[\u4e00-\u9fff]", s))
+  if cjk_count > 0:
+    # Guard against 1-2 stray ASR CJK homophones attached to a predominantly
+    # English sentence (e.g. '好。Yes, can you take me to the self-service kiosk?'),
+    # while preserving Chinese sentences that embed English loanwords
+    # ('我想做个 MRI 检查', 'Hallo, hallo. 你可以听到吗?').
+    if not (
+        latin_word_count >= 3
+        and en_hits >= 2
+        and latin_word_count >= cjk_count * 2
+    ):
+      return "zh"
   if re.search(r"[\u0400-\u04ff]", s):
     return "ru"
   if re.search(r"[\u0600-\u06ff]", s):
@@ -124,17 +296,34 @@ def detect_language(text: str) -> str | None:
   if re.search(r"[\u0e00-\u0e7f]", s):
     return "th"
   latin_letters = len(re.findall(r"[A-Za-zÀ-ÿ]", s))
-  if latin_letters < 6:
+  if latin_letters < 2:
     return None
-  lower = s.lower()
-  best, best_hits = None, 0
+  has_non_ascii_latin = bool(re.search(r"[À-ÿ¿¡œŒ]", s))
+  if not has_non_ascii_latin and _EN_SHORT_WORDS_RE.search(lower):
+    # Short English greetings ("Hi", "Hello", "Thanks", "Help") unless a
+    # non-English Latin greeting pair ("Hola gracias", "Bonjour merci") wins.
+    if latin_letters < 6:
+      return "en"
+  if latin_letters < 4:
+    return None
+  best_other, best_other_hits = None, 0
   for code, pat in _LATIN_LANG_MARKERS.items():
+    if code == "en":
+      continue
     hits = len(re.findall(pat, lower))
-    if hits > best_hits:
-      best, best_hits = code, hits
-  if best is None:
-    return "en" if latin_letters >= 12 else None
-  return best
+    if hits > best_other_hits:
+      best_other, best_other_hits = code, hits
+  if best_other is not None and best_other_hits > en_hits:
+    # In pure ASCII text (no accents/diacritics), require >=2 non-English hits
+    # so a single cross-lingual word like "pour" ("pour water") never hijacks
+    # an English utterance.
+    if has_non_ascii_latin or best_other_hits >= 2:
+      return best_other
+  if en_hits > 0:
+    return "en"
+  if not has_non_ascii_latin and latin_letters >= 8:
+    return "en"
+  return None
 
 
 def language_display_name(code: str | None) -> str | None:
@@ -171,6 +360,24 @@ def _strip_tool_behavior(tool: dict) -> dict:
       **tool,
       "functionDeclarations": [
           {k: v for k, v in decl.items() if k != "behavior"}
+          for decl in tool["functionDeclarations"]
+      ],
+  }
+
+
+def _set_tool_behavior_non_blocking(tool: dict) -> dict:
+  """Return a copy of a tool group with every declaration set to NON_BLOCKING.
+
+  Required by gemini-3.8-live-extended-thinking (Thinker-Talker), which
+  rejects BLOCKING declarations with 1007 and executes function tools
+  asynchronously through its background Thinker agent.
+  """
+  if "functionDeclarations" not in tool:
+    return {**tool, "behavior": "NON_BLOCKING"}
+  return {
+      **tool,
+      "functionDeclarations": [
+          {**decl, "behavior": "NON_BLOCKING"}
           for decl in tool["functionDeclarations"]
       ],
   }
@@ -246,8 +453,12 @@ class SessionManager:
       supports_blocking_tools: bool = True,
       heartbeat_only_when_task_active: bool = False,
       er_orchestrator_config: dict[str, Any] | None = None,
+      voice_name: str | None = None,
+      affective_dialog: bool = True,
   ):
     self.model = model
+    self.voice_name = session_config.normalize_voice_name(voice_name) if voice_name else None
+    self.affective_dialog = bool(affective_dialog)
     # Composite "Live + ER2" mode: config for the ER robot-task orchestrator
     # (model, tools, system_instruction, thinking_level); built in
     # start_session once the ToolCallHandler exists.
@@ -303,6 +514,7 @@ class SessionManager:
     # resume the conversation (plan, history) when the socket is replaced.
     self._resumption_handle: str | None = None
     self._setup_complete = asyncio.Event()
+    self._ever_setup_complete = False
     self._ui_queue: asyncio.Queue | None = None
     self._reconnect_count = 0
     # Incremented for every socket we open. Callbacks from a superseded
@@ -336,6 +548,12 @@ class SessionManager:
     self.user_language: str | None = None
     self.user_language_name: str | None = None
     self._last_user_input_time = 0.0
+    # Ongoing conversation continuity state (survives sliding-window context
+    # compression and socket reconnects so the robot never re-greets mid-chat).
+    self.user_turn_count: int = 0
+    self._last_counted_utterance_id: int | None = None
+    self._greeted_in_session: bool = False
+    self._recent_user_turns: list[str] = []
 
   def set_recording(self, enabled: bool) -> dict[str, Any]:
     """Start/stop recording this session to the private dataset bucket."""
@@ -379,6 +597,11 @@ class SessionManager:
     code = detect_language(text)
     if code and code != self.user_language:
       logger.info("User language switched: %s -> %s", self.user_language, code)
+      self._language_nudge_count = 0
+      if getattr(self, "_pending_action_nudge", "").startswith(
+          "[HEARTBEAT] LANGUAGE"
+      ):
+        self._pending_action_nudge = ""
     if code:
       self.user_language = code
       self.user_language_name = language_display_name(code)
@@ -387,10 +610,67 @@ class SessionManager:
   def _language_lock_line(self) -> str:
     if not self.user_language_name:
       return ""
+    if self.user_language == "en":
+      return (
+          "\n[LANGUAGE LOCK] The user is speaking English. Anything you say or"
+          " write MUST be 100% in English ONLY (do NOT reply in Chinese,"
+          " Portuguese, Spanish, or any other language)."
+      )
     return (
         f"\n[LANGUAGE LOCK] The user speaks {self.user_language_name}. Anything"
         f" you say or write MUST be in {self.user_language_name} only (this"
         " tick is English for system reasons, not because the user switched)."
+    )
+
+  def note_user_utterance(
+      self,
+      text: str,
+      utterance_id: int | None = None,
+      is_replace: bool = False,
+  ) -> None:
+    """Record a genuine user utterance for cross-compression continuity."""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if (
+        not clean
+        or clean == "🎤 正在识别语音…"
+        or clean.startswith(("[HEARTBEAT]", "[ROBOT", "[SYSTEM", "[USER COMMAND]"))
+    ):
+      return
+    snippet = clean[:90]
+    if utterance_id is not None:
+      if utterance_id != self._last_counted_utterance_id:
+        self._last_counted_utterance_id = utterance_id
+        self.user_turn_count += 1
+        self._recent_user_turns.append(snippet)
+      elif self._recent_user_turns:
+        self._recent_user_turns[-1] = snippet
+      else:
+        self._recent_user_turns.append(snippet)
+    else:
+      if is_replace and self._recent_user_turns:
+        self._recent_user_turns[-1] = snippet
+      else:
+        self.user_turn_count += 1
+        self._recent_user_turns.append(snippet)
+    if len(self._recent_user_turns) > 3:
+      self._recent_user_turns = self._recent_user_turns[-3:]
+
+  def conversation_continuity_line(self) -> str:
+    """Compact state anchor keeping ongoing conversation natural post-compression."""
+    if not self._greeted_in_session and self.user_turn_count <= 1:
+      return ""
+    recent = "; ".join(self._recent_user_turns[-3:])
+    recent_clause = (
+        f" Recent user topics: [{recent}]." if recent else ""
+    )
+    return (
+        "\n[CONVERSATION STATE] Ongoing mid-session conversation (already"
+        f" greeted earlier; user_turns={self.user_turn_count}).{recent_clause}"
+        " Do NOT say 'Hello', 'Hi', 'Hey', 'Welcome to...', or re-introduce"
+        " yourself on follow-up turns, and do NOT call"
+        " make_gesture('high_wave') unless the user explicitly greets you,"
+        " asks who you are, asks you to wave, or says goodbye. Stay stationary"
+        " unless the user explicitly asks you to move or guide/escort them."
     )
 
   def _get_heartbeat_text(self) -> str:
@@ -407,7 +687,11 @@ class SessionManager:
     context = handler.heartbeat_context() if handler is not None else ""
     if context:
       base = f"{base}\n{context}"
-    return base + self._language_lock_line()
+    return (
+        base
+        + self.conversation_continuity_line()
+        + self._language_lock_line()
+    )
 
   # ---- Realtime video throttle (TPM quota) ---------------------------------
 
@@ -577,6 +861,7 @@ class SessionManager:
         if handle:
           self._resumption_handle = handle
       if "setupComplete" in msg:
+        self._ever_setup_complete = True
         self.loop.call_soon_threadsafe(self._setup_complete.set)
     self.loop.call_soon_threadsafe(
         self.bus.publish_nowait,
@@ -667,32 +952,68 @@ class SessionManager:
     }
     if modality == "AUDIO":
       setup_dict["setup"]["outputAudioTranscription"] = {}
+      resolved_voice = session_config.normalize_voice_name(
+          getattr(self, "voice_name", None)
+      )
+      setup_dict["setup"]["generationConfig"]["speechConfig"] = {
+          "voiceConfig": {
+              "prebuiltVoiceConfig": {
+                  "voiceName": resolved_voice,
+              }
+          }
+      }
+      affective_on = bool(getattr(self, "affective_dialog", True))
+      # Keep native-audio temperature >= 0.7 (1.0 when affective expressiveness
+      # is ON for rich pitch/emotion dynamics; 0.7 when turned OFF for steadier
+      # delivery; never <= 0.3 which can cause tonal humming).
+      setup_dict["setup"]["generationConfig"]["temperature"] = (
+          1.0 if affective_on else 0.7
+      )
+      if affective_on and session_config.uses_wire_affective_dialog_flag(
+          model_name
+      ):
+        setup_dict["setup"]["generationConfig"]["enableAffectiveDialog"] = True
 
     # Add thinking config if a level is set. includeThoughts streams the
     # model's reasoning summaries back so the UI can render them.
-    # For default-thinking models (Robotics-ER, Argon), omitting thinkingConfig
-    # when thinking_level == "none" leaves the model's built-in dynamic thinking
+    # For default-thinking Robotics-ER models, omitting thinkingConfig when
+    # thinking_level == "none" leaves the model's built-in dynamic thinking
     # budget (~400-600 thought tokens) enabled; explicitly pass thinkingBudget=0
-    # to disable thinking.
+    # to disable thinking. Gemini 4 models (Hydrogen, Argon) reject
+    # thinkingBudget=0 with HTTP 400 and always use thinkingLevel instead.
     if self.thinking_level and self.thinking_level != "none":
-      setup_dict["setup"]["generationConfig"]["thinkingConfig"] = {
+      thinking_cfg: dict[str, Any] = {
           "thinkingLevel": self.thinking_level.upper(),
-          "includeThoughts": True,
       }
-    elif self.thinking_level == "none" and (
-        "robotics" in model_name or "argon" in model_name
-    ):
+      if self.thinking_level.lower() != "minimal":
+        thinking_cfg["includeThoughts"] = True
+      setup_dict["setup"]["generationConfig"]["thinkingConfig"] = thinking_cfg
+    elif self.thinking_level == "none" and "robotics" in model_name:
       setup_dict["setup"]["generationConfig"]["thinkingConfig"] = {
           "thinkingBudget": 0,
       }
 
-    # Add tools. For models that reject "behavior": "BLOCKING" (1007), send
-    # the declarations without the field; self.tools is left untouched so the
-    # ToolCallHandler keeps its blocking scheduling semantics.
+    # Add tools. Wire behavior depends on both model and thinking level:
+    # - Thinker-Talker sessions (gemini-4-live with LOW/MEDIUM/HIGH, or legacy
+    #   gemini-3.8-live-extended-thinking) REQUIRE explicit NON_BLOCKING on all
+    #   function declarations so the background Thinker routes tools
+    #   asynchronously without stalling the Talker (BLOCKING -> 1007).
+    # - Models supporting BLOCKING tools (ER streaming, gemini-4-live in fast
+    #   none/minimal mode) preserve tool declarations as-is.
+    # - Legacy non-blocking-only Live models (gemini-3.8-live) omit the field.
+    # self.tools stays untouched so ToolCallHandler keeps client-side semantics.
+    use_thinker_talker = session_config.uses_thinker_talker(
+        model_name, self.thinking_level
+    )
+    allow_blocking = self.supports_blocking_tools and not use_thinker_talker
     for tool in self.tools:
-      setup_dict["setup"]["tools"].append(
-          tool if self.supports_blocking_tools else _strip_tool_behavior(tool)
-      )
+      if allow_blocking:
+        wire_tool = tool
+      elif use_thinker_talker:
+        wire_tool = _set_tool_behavior_non_blocking(tool)
+      else:
+        wire_tool = _strip_tool_behavior(tool)
+      setup_dict["setup"]["tools"].append(wire_tool)
 
     # Server-side sliding-window context compression. The server drops the
     # OLDEST turns first and keeps the most recent ones (incl. their video
@@ -706,8 +1027,10 @@ class SessionManager:
     if getattr(self, "heartbeat_only_when_task_active", False):
       trigger, target = 48000, 32000
     else:
-      # 40K/28K tripped 1011 (per-minute quota) about once a minute on ER.
-      trigger, target = 24000, 16000
+      # 40K/28K tripped 1011 (per-minute quota) about once a minute on ER;
+      # 28K/20K stays well under quota while keeping ~6K tokens of chat history
+      # beyond the ~14K system instruction + scenario RAG tool schemas.
+      trigger, target = 28000, 20000
     trigger = int(os.environ.get("COMPRESSION_TRIGGER_TOKENS", trigger))
     target = int(os.environ.get("COMPRESSION_TARGET_TOKENS", target))
     setup_dict["setup"]["contextWindowCompression"] = {
@@ -746,6 +1069,9 @@ class SessionManager:
   # Longest plausible single utterance. ``user_speaking`` set longer than
   # this without an ACTIVITY_END is treated as stale VAD state.
   _STALE_SPEECH_S = 30.0
+  # Longest plausible background Thinker chain (interactionStatus=IN_PROGRESS
+  # without IDLE) before treating the flag as stale.
+  _STALE_THINKER_S = 30.0
 
   def _notify_ui(self, payload: dict) -> None:
     """Best-effort status notice for the browser (dropped when no UI)."""
@@ -772,6 +1098,8 @@ class SessionManager:
         logger.info("Clearing stale user_speaking flag after reconnect")
       dm.user_speaking.clear()
       dm.model_generating.clear()
+      dm.interaction_in_progress.clear()
+      dm.interaction_in_progress_since = 0.0
       dm.last_user_speech_end = None
     self._heartbeat_in_flight = False
     self._interrupted = False
@@ -785,17 +1113,10 @@ class SessionManager:
     except Exception:  # pylint: disable=broad-except
       pass
 
-  async def _open_stream(self, resume_handle: str | None) -> bool:
-    """Create a socket, send setup and wait for setupComplete."""
-    # Hold the send lock while swapping sockets: the audio/video sender
-    # tasks follow ``self.stream`` dynamically and must not slip a
-    # realtimeInput frame onto the new socket before its setup message.
-    async with self._stream_lock:
-      old = self.stream
-      stream = await self._start_stream()
-      if old is not None and old is not stream:
-        await self._close_stream(old)
-      await self._send_setup(resume_handle)
+  async def _wait_for_setup_complete(
+      self, stream, resume_handle: str | None = None
+  ) -> bool:
+    """Wait up to _SETUP_COMPLETE_TIMEOUT_S for setupComplete on ``stream``."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + self._SETUP_COMPLETE_TIMEOUT_S
     while not self._setup_complete.is_set():
@@ -823,6 +1144,19 @@ class SessionManager:
         pass
     return True
 
+  async def _open_stream(self, resume_handle: str | None) -> bool:
+    """Create a socket, send setup and wait for setupComplete."""
+    # Hold the send lock while swapping sockets: the audio/video sender
+    # tasks follow ``self.stream`` dynamically and must not slip a
+    # realtimeInput frame onto the new socket before its setup message.
+    async with self._stream_lock:
+      old = self.stream
+      stream = await self._start_stream()
+      if old is not None and old is not stream:
+        await self._close_stream(old)
+      await self._send_setup(resume_handle)
+    return await self._wait_for_setup_complete(stream, resume_handle)
+
   async def _reconnect(self, max_retries: int = 3) -> bool:
     """Replace the Gemini stream with exponential backoff.
 
@@ -830,11 +1164,31 @@ class SessionManager:
     conversation and plan context) and falls back to a fresh session.
     Returns False when the stream cannot be re-established.
     """
+    dead = self.stream
+    close_code = getattr(dead, "close_code", None)
+    close_reason = getattr(dead, "close_reason", "") or ""
+    if getattr(dead, "closed_locally", False) and close_code is None:
+      close_reason = close_reason or "closed locally (stall detected)"
+
+    vertex_fallback = False
+    if (
+        not getattr(self, "_ever_setup_complete", False)
+        and isinstance(self.client, live_api_client.VertexLiveApiClient)
+        and self.api_key
+    ):
+      live_api_client.disable_vertex_live(
+          self.model, close_reason or f"code={close_code}"
+      )
+      self.client = live_api_client.GeminiLiveApiClient(api_key=self.api_key)
+      vertex_fallback = True
+
     now = time.monotonic()
     last_rc = getattr(self, '_last_reconnect_time', 0)
     rapid_count = getattr(self, '_rapid_reconnect_count', 0)
 
-    if now - last_rc < 5.0:
+    if vertex_fallback:
+      rapid_count = 0
+    elif now - last_rc < 5.0:
       rapid_count += 1
     else:
       rapid_count = 0
@@ -850,11 +1204,6 @@ class SessionManager:
       })
       return False
 
-    dead = self.stream
-    close_code = getattr(dead, "close_code", None)
-    close_reason = getattr(dead, "close_reason", "") or ""
-    if getattr(dead, "closed_locally", False) and close_code is None:
-      close_reason = close_reason or "closed locally (stall detected)"
     self._reconnect_count += 1
     # The old socket is gone: stale speech/turn flags must not survive it.
     self._reset_turn_state()
@@ -870,7 +1219,7 @@ class SessionManager:
       )
 
     for attempt in range(max_retries):
-      wait_time = 2**attempt
+      wait_time = 0 if (vertex_fallback and attempt == 0) else 2**attempt
       if quota_exhausted:
         wait_time = max(wait_time, 6 * (attempt + 1))
       logger.warning(
@@ -1066,6 +1415,51 @@ class SessionManager:
         self._record_bus_event,
     )
 
+    async def _track_user_language(event: event_bus.Event):
+      """Track user language & turn continuity across all session modes."""
+      if event.type == event_bus.EventType.USER_TRANSCRIPT:
+        uid = None
+        is_replace = False
+        if isinstance(event.data, dict):
+          full_txt = event.data.get("full_text") or event.data.get("text") or ""
+          uid = event.data.get("utterance_id")
+          is_replace = bool(event.data.get("replace"))
+        else:
+          full_txt = str(event.data or "")
+        if full_txt.strip() and full_txt.strip() != "🎤 正在识别语音…":
+          self.note_user_language(full_txt)
+          self.note_user_utterance(
+              full_txt, utterance_id=uid, is_replace=is_replace
+          )
+      elif event.type == event_bus.EventType.TEXT_INPUT:
+        txt = str(event.data or "").strip()
+        if (
+            txt
+            and not txt.startswith("[HEARTBEAT]")
+            and not txt.startswith("[ROBOT")
+            and not txt.startswith("[SYSTEM")
+            and not txt.startswith("[USER COMMAND]")
+        ):
+          self.note_user_language(txt)
+          self.note_user_utterance(txt)
+      elif event.type == event_bus.EventType.GEMINI_TEXT:
+        txt = (
+            event.data.get("text", "")
+            if isinstance(event.data, dict)
+            else str(event.data or "")
+        )
+        if txt.strip() and self.user_turn_count >= 1:
+          self._greeted_in_session = True
+
+    self.bus.subscribe(
+        [
+            event_bus.EventType.USER_TRANSCRIPT,
+            event_bus.EventType.TEXT_INPUT,
+            event_bus.EventType.GEMINI_TEXT,
+        ],
+        _track_user_language,
+    )
+
     async def _ui_handler(event: event_bus.Event):
       await ui_queue.put(event)
 
@@ -1075,6 +1469,19 @@ class SessionManager:
 
     await self._send_setup()
     self._last_server_msg_at = time.monotonic()
+    if (
+        isinstance(self.client, live_api_client.VertexLiveApiClient)
+        and self.api_key
+    ):
+      if not await self._wait_for_setup_complete(self.stream):
+        reason = (
+            getattr(self.stream, "close_reason", "")
+            or f"code={getattr(self.stream, 'close_code', None)}"
+        )
+        live_api_client.disable_vertex_live(self.model, reason)
+        self.client = live_api_client.GeminiLiveApiClient(api_key=self.api_key)
+        await self._open_stream(None)
+        self._last_server_msg_at = time.monotonic()
 
     # --- Start input tasks and heartbeat ---
 
@@ -1101,12 +1508,20 @@ class SessionManager:
       post_action_settle = 1.0
       self._last_action_turn_time = 0.0
       self._pending_user_action_text = ""
+      self._last_user_action_utterance_id: int | None = None
+      self._last_user_was_non_action = False
       self._current_turn_assistant_text = ""
       self._pending_action_nudge = ""
       self._action_nudge_retries = 0
       self._language_nudge_count = 0
       if not hasattr(self, "_quota_cooldown_until"):
         self._quota_cooldown_until = 0.0
+
+      def _clear_non_language_action_nudge() -> None:
+        self._pending_user_action_text = ""
+        if not self._pending_action_nudge.startswith("[HEARTBEAT] LANGUAGE"):
+          self._pending_action_nudge = ""
+        self._action_nudge_retries = 0
 
       async def _on_user_or_assistant_text(event: event_bus.Event):
         if event.type == event_bus.EventType.USER_TRANSCRIPT:
@@ -1115,30 +1530,70 @@ class SessionManager:
               if isinstance(event.data, dict)
               else str(event.data or "")
           )
-          if txt.strip() and txt.strip() != "🎤 正在识别语音…":
-            self.note_user_language(txt)
+          full_txt = (
+              (event.data.get("full_text") or txt)
+              if isinstance(event.data, dict)
+              else txt
+          )
+          uid = (
+              event.data.get("utterance_id")
+              if isinstance(event.data, dict)
+              else None
+          )
+          if full_txt.strip() and full_txt.strip() != "🎤 正在识别语音…":
+            self.note_user_language(full_txt)
           is_replace = (
               bool(event.data.get("replace"))
               if isinstance(event.data, dict)
               else False
           )
+          if full_txt.strip() == "🎤 正在识别语音…":
+            return
           if is_replace:
             if _is_action_request_text(txt):
-              self._pending_user_action_text = txt.strip()
-          else:
-            combined = f"{self._pending_user_action_text}{txt}".strip()
-            if _is_action_request_text(combined) or _is_action_request_text(txt):
-              self._pending_user_action_text = combined[-200:]
-              self._action_nudge_retries = 0
-        elif event.type == event_bus.EventType.TEXT_INPUT:
-          txt = str(event.data or "").strip()
-          if txt and not txt.startswith("[HEARTBEAT]"):
-            self.note_user_language(txt)
-            if _is_action_request_text(txt):
-              self._pending_user_action_text = txt[:200]
+              self._pending_user_action_text = txt.strip()[:200]
+              self._last_user_was_non_action = False
               self._action_nudge_retries = 0
             else:
+              self._last_user_was_non_action = True
+              _clear_non_language_action_nudge()
+          else:
+            if (
+                uid is not None
+                and uid != self._last_user_action_utterance_id
+            ):
+              self._last_user_action_utterance_id = uid
               self._pending_user_action_text = ""
+              if not self._pending_action_nudge.startswith(
+                  "[HEARTBEAT] LANGUAGE"
+              ):
+                self._pending_action_nudge = ""
+              self._action_nudge_retries = 0
+            candidate = full_txt.strip()
+            if _is_action_request_text(candidate):
+              self._pending_user_action_text = candidate[-200:]
+              self._last_user_was_non_action = False
+              self._action_nudge_retries = 0
+            else:
+              self._last_user_was_non_action = True
+              _clear_non_language_action_nudge()
+        elif event.type == event_bus.EventType.TEXT_INPUT:
+          txt = str(event.data or "").strip()
+          if (
+              txt
+              and not txt.startswith("[HEARTBEAT]")
+              and not txt.startswith("[ROBOT")
+              and not txt.startswith("[SYSTEM")
+          ):
+            self.note_user_language(txt)
+            self._last_user_action_utterance_id = None
+            if _is_action_request_text(txt):
+              self._pending_user_action_text = txt[:200]
+              self._last_user_was_non_action = False
+              self._action_nudge_retries = 0
+            else:
+              self._last_user_was_non_action = True
+              _clear_non_language_action_nudge()
         elif event.type == event_bus.EventType.GEMINI_TEXT:
           txt = (
               event.data.get("text", "")
@@ -1178,6 +1633,7 @@ class SessionManager:
           called_embodiment_action = bool(
               set(tool_names) & _REAL_EMBODIMENT_ACTION_TOOLS
           )
+          called_info_or_rag = bool(set(tool_names) & _INFO_AND_RAG_TOOLS)
           # Reply-language lock: native-audio Live models occasionally drift
           # into German / Spanish / English after a run of English-formatted
           # tool responses and heartbeats. If the spoken reply is clearly not
@@ -1210,21 +1666,21 @@ class SessionManager:
           elif not wrong_lang and assistant_reply.strip():
             self._language_nudge_count = 0
 
-          if called_embodiment_action:
-            self._pending_user_action_text = ""
-            if not self._pending_action_nudge.startswith(
-                "[HEARTBEAT] LANGUAGE"
-            ):
-              self._pending_action_nudge = ""
-            self._action_nudge_retries = 0
+          if (
+              called_embodiment_action
+              or called_info_or_rag
+              or _EXPLICIT_REFUSAL_REPLY_RE.search(assistant_reply)
+          ):
+            _clear_non_language_action_nudge()
+          elif interaction_status == "IN_PROGRESS":
+            # Extended-thinking (Thinker-Talker) Live models emit an
+            # intermediate turnComplete with interactionStatus=IN_PROGRESS
+            # right after speaking their opening holding phrase while the
+            # background Thinker is still running tools. NEVER queue an action
+            # nudge or send clientContent while Thinker is IN_PROGRESS.
+            self._last_action_turn_time = loop.time()
           elif self._pending_action_nudge:
             pass  # A language correction is already queued for this turn.
-          elif interaction_status == "IN_PROGRESS" and not tool_names:
-            # Extended-thinking Live models emit an intermediate turnComplete
-            # with interactionStatus=IN_PROGRESS right after speaking their
-            # opening acknowledgment while toolCalls are still being generated.
-            # Give the server 1.5s to deliver those toolCalls before nudging.
-            self._last_action_turn_time = loop.time()
           elif (
               ("update_plan" in tool_names or "draw_points" in tool_names)
               and self._pending_user_action_text
@@ -1244,9 +1700,13 @@ class SessionManager:
             # Delivered at the next heartbeat slot (respects the 3 s floor).
           elif (
               not called_embodiment_action
+              and not self._last_user_was_non_action
               and (
                   _is_action_request_text(self._pending_user_action_text)
-                  or _is_unfulfilled_action_reply(assistant_reply)
+                  or _is_unfulfilled_action_reply(
+                      assistant_reply,
+                      strict_only=not bool(self._pending_user_action_text),
+                  )
               )
               and self._action_nudge_retries < 2
           ):
@@ -1254,7 +1714,7 @@ class SessionManager:
             req_desc = self._pending_user_action_text or "user manipulation request"
             self._pending_action_nudge = (
                 "[HEARTBEAT] SYSTEM MANDATE: The user just requested a physical"
-                f" robot task ({req_desc!r}). You are the embodied Spot robot"
+                f" robot task ({req_desc!r}). You are the embodied robot"
                 " arm — NEVER give manual human DIY instructions and NEVER"
                 " stop after saying you will look. Right now in this turn, you"
                 " MUST call update_plan(goal=..., steps=['detect() - ...',"
@@ -1346,6 +1806,19 @@ class SessionManager:
           since_speech = time.monotonic() - dm.last_user_speech_end
           if since_speech < post_speech_grace:
             return "post_speech_grace"
+        if dm.interaction_in_progress.is_set():
+          last_activity = max(
+              getattr(dm, "interaction_in_progress_since", 0.0) or 0.0,
+              getattr(dm, "last_model_output_time", 0.0) or 0.0,
+          ) or time.monotonic()
+          if time.monotonic() - last_activity < self._STALE_THINKER_S:
+            return "thinker_in_progress"
+          logger.warning(
+              "interaction_in_progress idle for >%.0fs without IDLE; clearing",
+              self._STALE_THINKER_S,
+          )
+          dm.interaction_in_progress.clear()
+          dm.interaction_in_progress_since = 0.0
         if dm.model_generating.is_set():
           return "model_generating"
         if dm.speaking.is_set():
@@ -1430,6 +1903,7 @@ class SessionManager:
               #    _STALE_SPEECH_S); other soft holds (TTS / model generating)
               #    are bounded by safety_timeout.
               hold_started = loop.time()
+              initial_hold_started = hold_started
               last_reason = None
               forced_reason = None
               while True:
@@ -1439,7 +1913,24 @@ class SessionManager:
                 if reason != last_reason:
                   logger.info("Holding %s heartbeat: %s", trigger, reason)
                   last_reason = reason
-                if reason in ("blocking_tool", "user_speaking", "mic_active"):
+                if reason in (
+                    "blocking_tool",
+                    "user_speaking",
+                    "mic_active",
+                    "thinker_in_progress",
+                ):
+                  hold_started = loop.time()
+                elif (
+                    reason == "model_generating"
+                    and self.decision_making is not None
+                    and time.monotonic()
+                    - getattr(self.decision_making, "last_model_output_time", 0.0)
+                    < 3.0
+                    and loop.time() - initial_hold_started < 30.0
+                ):
+                  # Spoken audio / outputTranscription chunks are actively
+                  # streaming right now (not wedged) — do not interrupt a
+                  # 12-second spoken RAG answer at 10s.
                   hold_started = loop.time()
                 elif loop.time() - hold_started > safety_timeout:
                   logger.warning(
@@ -1533,6 +2024,11 @@ class SessionManager:
               if self._pending_action_nudge:
                 hb_text = self._pending_action_nudge
                 self._pending_action_nudge = ""
+                if (
+                    not hb_text.startswith("[HEARTBEAT] LANGUAGE")
+                    and "[LANGUAGE LOCK]" not in hb_text
+                ):
+                  hb_text = hb_text + self._language_lock_line()
                 trigger = f"{trigger}+action_nudge"
               else:
                 hb_text = self._get_heartbeat_text()
@@ -1579,11 +2075,26 @@ class SessionManager:
             ):
               await asyncio.sleep(0.5)
               continue
-            while (
-                self.decision_making is not None
-                and self.decision_making.speaking.is_set()
+            # Respect idle-skip for non-heartbeat-native models (e.g. 3.8 Live,
+            # 3.8 Live Extended Thinking, Hydrogen) even in legacy mode so
+            # heartbeats never hijack normal conversation turns.
+            if (
+                self.heartbeat_only_when_task_active
+                and not (
+                    self.tool_handler is not None
+                    and self.tool_handler.task_active()
+                )
             ):
-              await asyncio.sleep(1.0)
+              await asyncio.sleep(0.5)
+              continue
+            if self.decision_making is not None and (
+                self.decision_making.speaking.is_set()
+                or self.decision_making.model_generating.is_set()
+                or self.decision_making.interaction_in_progress.is_set()
+                or self.decision_making.user_speaking.is_set()
+            ):
+              await asyncio.sleep(0.5)
+              continue
 
             heartbeat_msg = {
                 "clientContent": {

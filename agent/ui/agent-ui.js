@@ -32,28 +32,48 @@ let endpointDropdown = document.getElementById('endpointDropdown');
 // Audio Toggle DOM
 let audioToggleBtn = document.getElementById('audioToggleBtn');
 
-// Agent Selector DOM
-let agentSelectorBtn = document.getElementById('agentSelectorBtn');
+// Agent Badge DOM
 let agentSelectorLabel = document.getElementById('agentSelectorLabel');
-let agentDropdown = document.getElementById('agentDropdown');
+
+function normalizeAgentName(name) {
+  const cleaned = String(name || '').trim().toLowerCase();
+  return (!cleaned || cleaned === 'spot') ? 'robot' : cleaned;
+}
 
 const ENDPOINT_MODELS = {
   gemini_live_api: [
     { model: 'models/gemini-robotics-er-2-streaming-preview', label: 'models/gemini-robotics-er-2-streaming-preview', modality: 'TEXT', textOnly: true },
-    { model: 'models/gemini-3.8-live', label: 'models/gemini-3.8-live', modality: 'AUDIO', textOnly: false },
-    { model: 'models/gemini-3.8-live-extended-thinking', label: 'models/gemini-3.8-live-extended-thinking', modality: 'AUDIO', textOnly: false },
+    { model: 'models/gemini-robotics-er-2-preview', label: 'models/gemini-robotics-er-2-preview (Gemini Platform)', modality: 'TEXT', textOnly: true },
+    // Cascade: Gemini ASR -> gemini-4-hydrogen (Vertex AI global generateContent) -> server TTS.
+    { model: 'models/gemini-4-hydrogen', label: 'models/gemini-4-hydrogen (Gemini Platform · ASR + TTS)', modality: 'TEXT', textOnly: true },
+    // Unified Gemini 4 Live: NONE/MINIMAL = fast Talker-only; LOW/MEDIUM/HIGH = Hydrogen Thinker-Talker.
+    { model: 'models/gemini-4-live', label: 'models/gemini-4-live (Fast / Hydrogen Thinking)', modality: 'AUDIO', textOnly: false },
     // Cascade: Gemini ASR -> gemini-4-argon (generateContent) -> server TTS.
     { model: 'models/gemini-4-argon', label: 'gemini-4-argon (ASR + TTS cascade)', modality: 'TEXT', textOnly: true },
-    // Gemini 3.8 Live for voice + light tools; ER2 (non-streaming) plans robot tasks.
-    { model: 'models/gemini-3.8-live+er2', label: 'gemini-3.8-live + ER2 planner', modality: 'AUDIO', textOnly: false }
+    // Gemini 4 Live (fast Talker-only) for voice + light tools; ER2 or Hydrogen plans robot tasks.
+    { model: 'models/gemini-4-live+er2', label: 'gemini-4-live + ER2 planner (Live API + Gemini Platform)', modality: 'AUDIO', textOnly: false },
+    { model: 'models/gemini-4-live+hydrogen', label: 'gemini-4-live + Hydrogen planner (Live API + Gemini Platform)', modality: 'AUDIO', textOnly: false }
   ]
+};
+
+const LEGACY_MODEL_MIGRATIONS = {
+  'models/gemini-3.8-live': 'models/gemini-4-live',
+  'models/gemini-3.8-live-extended-thinking': 'models/gemini-4-live',
+  'models/gemini-3.8-live+er2': 'models/gemini-4-live+er2',
+  'models/gemini-3.8-live+hydrogen': 'models/gemini-4-live+hydrogen',
 };
 
 let selectedEndpointType =
   localStorage.getItem('lite_endpoint_type') || 'gemini_live_api';
 
+let _storedModel = localStorage.getItem('lite_model');
+if (_storedModel && LEGACY_MODEL_MIGRATIONS[_storedModel]) {
+  _storedModel = LEGACY_MODEL_MIGRATIONS[_storedModel];
+  localStorage.setItem('lite_model', _storedModel);
+}
+
 let selectedModel =
-  localStorage.getItem('lite_model') ||
+  _storedModel ||
   ENDPOINT_MODELS[selectedEndpointType][0].model;
 
 let selectedAudioEnabled = localStorage.getItem('lite_audio_enabled') !==
@@ -81,33 +101,210 @@ function saveThinkingLevel(model, level) {
 }
 
 // The level that will be sent on the next Connect for the given model:
-// unsupported → 'none'; else user's saved choice; else model default.
+// unsupported → 'none'; else user's saved choice (if allowed by this model); else model default.
+function allowedThinkingLevels(model) {
+  const info = modelThinkingInfo[modelKey(model)];
+  if (info && Array.isArray(info.levels) && info.levels.length) {
+    return info.levels;
+  }
+  const key = modelKey(model);
+  if (key === 'gemini-4-hydrogen') return ['low', 'medium', 'high', 'xhigh'];
+  if (key === 'gemini-4-argon') return ['low', 'medium', 'high'];
+  return ['none', 'minimal', 'low', 'medium', 'high'];
+}
+
 function pendingThinkingLevel(model) {
   const info = modelThinkingInfo[modelKey(model)];
   if (info && info.supported === false) return 'none';
-  return savedThinkingLevel(model) || (info && info.default) || 'low';
+  const allowed = allowedThinkingLevels(model);
+  const saved = savedThinkingLevel(model);
+  if (saved && allowed.includes(saved)) return saved;
+  return (info && info.default) || (allowed.includes('low') ? 'low' : allowed[0]);
 }
 
 // Level the *current* live session was started with (null when offline).
 let activeThinkingLevel = null;
+
+// Business Scenario, Role Persona & RAG Knowledge Base state
+let selectedScenarioId = localStorage.getItem('er2_scenario_id') || 'default';
+let activeSessionScenarioId = null;
+let scenarioCatalog = [];
+let scenarioCustomPersonaMap = {};
+let scenarioCustomKbMap = {};
+
+// Complete catalog of all 30 official Gemini Live & Gemini TTS human voices.
+const DEFAULT_VOICE_CATALOG = [
+  // Female voices (14)
+  { name: 'Aoede', gender: 'Female', pitch: 'Middle Pitch', style: 'Breezy, relaxed, conversational' },
+  { name: 'Zephyr', gender: 'Female', pitch: 'Higher Pitch', style: 'Bright, sunny, highly cheerful' },
+  { name: 'Sulafat', gender: 'Female', pitch: 'Middle Pitch', style: 'Warm, inviting, supportive' },
+  { name: 'Leda', gender: 'Female', pitch: 'Higher Pitch', style: 'Youthful, relaxed, upbeat' },
+  { name: 'Laomedeia', gender: 'Female', pitch: 'Higher Pitch', style: 'Upbeat, active, lively' },
+  { name: 'Autonoe', gender: 'Female', pitch: 'Middle Pitch', style: 'Bright, energetic' },
+  { name: 'Callirrhoe', gender: 'Female', pitch: 'Middle Pitch', style: 'Easy-going, friendly, casual' },
+  { name: 'Despina', gender: 'Female', pitch: 'Middle Pitch', style: 'Smooth, conversational' },
+  { name: 'Kore', gender: 'Female', pitch: 'Middle Pitch', style: 'Firm, steady, clear' },
+  { name: 'Erinome', gender: 'Female', pitch: 'Middle Pitch', style: 'Clear, conversational' },
+  { name: 'Vindemiatrix', gender: 'Female', pitch: 'Middle Pitch', style: 'Gentle, soft, calming' },
+  { name: 'Achernar', gender: 'Female', pitch: 'Higher Pitch', style: 'Soft, quiet, gentle' },
+  { name: 'Pulcherrima', gender: 'Female', pitch: 'Middle Pitch', style: 'Forward, direct, active' },
+  { name: 'Gacrux', gender: 'Female', pitch: 'Middle Pitch', style: 'Mature, seasoned, expert' },
+  // Male voices (16)
+  { name: 'Puck', gender: 'Male', pitch: 'Middle Pitch', style: 'Upbeat, energetic' },
+  { name: 'Fenrir', gender: 'Male', pitch: 'Lower-Middle Pitch', style: 'Excitable, upbeat' },
+  { name: 'Umbriel', gender: 'Male', pitch: 'Lower-Middle Pitch', style: 'Easy-going, warm, friendly' },
+  { name: 'Achird', gender: 'Male', pitch: 'Lower-Middle Pitch', style: 'Friendly, approachable, conversational' },
+  { name: 'Sadachbia', gender: 'Male', pitch: 'Lower Pitch', style: 'Lively, active' },
+  { name: 'Charon', gender: 'Male', pitch: 'Deep Pitch', style: 'Informative, deep, steady' },
+  { name: 'Algieba', gender: 'Male', pitch: 'Lower Pitch', style: 'Smooth, calm, helpful' },
+  { name: 'Orus', gender: 'Male', pitch: 'Lower-Middle Pitch', style: 'Firm, steady' },
+  { name: 'Sadaltager', gender: 'Male', pitch: 'Middle Pitch', style: 'Knowledgeable, educational' },
+  { name: 'Iapetus', gender: 'Male', pitch: 'High Register', style: 'Clear, crisp' },
+  { name: 'Alnilam', gender: 'Male', pitch: 'Lower-Middle Pitch', style: 'Firm, balanced, authoritative' },
+  { name: 'Rasalgethi', gender: 'Male', pitch: 'Middle Pitch', style: 'Informative, structured' },
+  { name: 'Schedar', gender: 'Male', pitch: 'Lower-Middle Pitch', style: 'Even, neutral, steady' },
+  { name: 'Zubenelgenubi', gender: 'Male', pitch: 'Lower-Middle Pitch', style: 'Casual, everyday conversational' },
+  { name: 'Algenib', gender: 'Male', pitch: 'Lower Pitch', style: 'Gravelly, textured, conversational' },
+  { name: 'Enceladus', gender: 'Male', pitch: 'Lower Pitch', style: 'Breathy, textured' },
+];
+let voiceCatalog = DEFAULT_VOICE_CATALOG.slice();
+let selectedVoiceName = localStorage.getItem('lite_voice_name') || 'Puck';
+let selectedAffectiveDialog = localStorage.getItem('lite_affective_dialog') !== 'false';
+let activeSessionVoiceName = null;
+let activeSessionAffectiveDialog = null;
+let previewAudioEl = null;
+
+function normalizeUiVoiceName(raw) {
+  const cleaned = String(raw || '').trim();
+  const tail = cleaned.includes('-') ? cleaned.split('-').pop() : cleaned;
+  const found = voiceCatalog.find(v => v.name.toLowerCase() === tail.toLowerCase());
+  return found ? found.name : 'Puck';
+}
+selectedVoiceName = normalizeUiVoiceName(selectedVoiceName);
+
+function stopVoicePreview() {
+  if (previewAudioEl) {
+    try { previewAudioEl.pause(); } catch (_) {}
+    previewAudioEl = null;
+  }
+  const btn = document.getElementById('preview-voice-btn');
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = '🔊 Preview';
+  }
+}
+
+function renderVoiceProfileMeta() {
+  const metaEl = document.getElementById('voice-profile-meta');
+  const activeCodeEl = document.getElementById('config-tts-voice');
+  const v = voiceCatalog.find(item => item.name === selectedVoiceName) || voiceCatalog[0];
+  if (activeCodeEl && v) {
+    activeCodeEl.textContent = `${v.name} · ${selectedAffectiveDialog ? 'Affective ON' : 'Neutral'}`;
+  }
+  if (!metaEl || !v) return;
+  metaEl.innerHTML = '';
+  const genderPill = document.createElement('span');
+  genderPill.className = 'voice-meta-pill ' + (v.gender === 'Female' ? 'voice-meta-female' : 'voice-meta-male');
+  genderPill.textContent = v.gender;
+  const pitchPill = document.createElement('span');
+  pitchPill.className = 'voice-meta-pill';
+  pitchPill.textContent = v.pitch;
+  const stylePill = document.createElement('span');
+  stylePill.className = 'voice-meta-pill voice-meta-style';
+  stylePill.textContent = v.style;
+  metaEl.appendChild(genderPill);
+  metaEl.appendChild(pitchPill);
+  metaEl.appendChild(stylePill);
+}
+
+function populateVoiceSelect() {
+  const sel = document.getElementById('config-voice-select');
+  if (!sel) return;
+  sel.innerHTML = '';
+  const females = voiceCatalog.filter(v => v.gender === 'Female');
+  const males = voiceCatalog.filter(v => v.gender !== 'Female');
+  const addGroup = (label, items) => {
+    if (!items.length) return;
+    const grp = document.createElement('optgroup');
+    grp.label = `${label} (${items.length})`;
+    items.forEach(v => {
+      const opt = document.createElement('option');
+      opt.value = v.name;
+      opt.textContent = `${v.name} — ${v.style} (${v.pitch})`;
+      grp.appendChild(opt);
+    });
+    sel.appendChild(grp);
+  };
+  addGroup('Female Voices', females);
+  addGroup('Male Voices', males);
+  selectedVoiceName = normalizeUiVoiceName(selectedVoiceName);
+  sel.value = selectedVoiceName;
+  const affChk = document.getElementById('config-affective-dialog');
+  if (affChk) affChk.checked = selectedAffectiveDialog;
+  renderVoiceProfileMeta();
+}
+
+function updateVoiceReconnectBanner() {
+  const banner = document.getElementById('voice-reconnect-banner');
+  if (!banner) return;
+  const connected = typeof geminiClient !== 'undefined' && geminiClient.isConnected();
+  const changed = connected && (
+    (activeSessionVoiceName !== null && activeSessionVoiceName !== selectedVoiceName) ||
+    (activeSessionAffectiveDialog !== null && activeSessionAffectiveDialog !== selectedAffectiveDialog)
+  );
+  banner.classList.toggle('hidden', !changed);
+}
+
+async function persistVoiceSettingsToServer() {
+  try {
+    await fetch('/api/config/voice', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        voice_name: selectedVoiceName,
+        affective_dialog: selectedAffectiveDialog,
+      }),
+    });
+  } catch (e) {
+    console.warn('Failed to sync voice settings to server:', e);
+  }
+}
 
 function syncThinkingLevelForModel(model) {
   const sel = document.getElementById('config-thinking-level');
   if (sel) {
     const info = modelThinkingInfo[modelKey(model)];
     const help = sel.parentElement && sel.parentElement.previousElementSibling;
+    const allowed = allowedThinkingLevels(model);
     if (info && info.supported === false) {
+      Array.from(sel.options).forEach(opt => {
+        opt.disabled = false;
+        opt.hidden = false;
+      });
       sel.value = 'none';
       sel.disabled = true;
       sel.title = 'This model does not support thinking levels';
       if (help) help.textContent = 'Not supported by this model (always off).';
     } else {
+      Array.from(sel.options).forEach(opt => {
+        const ok = allowed.includes(opt.value);
+        opt.disabled = !ok;
+        opt.hidden = !ok;
+      });
       sel.disabled = false;
       sel.title = '';
       sel.value = pendingThinkingLevel(model);
-      if (help) help.textContent =
-        'Controls how much the model thinks before responding. ' +
-        'Saved immediately; takes effect on the next Connect.';
+      if (help) {
+        const key = modelKey(model);
+        const restricted = !allowed.includes('none') || allowed.includes('xhigh');
+        if (key === 'gemini-4-live') {
+          help.textContent = 'NONE / MINIMAL = Fast voice mode (Talker-only, lowest latency); LOW / MEDIUM / HIGH = Deeper thinking mode (Hydrogen Thinker-Talker). Saved immediately; takes effect on the next Connect.';
+        } else {
+          help.textContent = restricted
+            ? `Supported levels for ${key}: ${allowed.map(l => l.toUpperCase()).join(' / ')}. Saved immediately; takes effect on the next Connect.`
+            : 'Controls how much the model thinks before responding. Saved immediately; takes effect on the next Connect.';
+        }
+      }
     }
   }
   renderThinkingStatus();
@@ -408,25 +605,29 @@ async function initServerDefaults() {
     if (!resp.ok) throw new Error();
     const defaults = await resp.json();
     if (defaults.thinking) modelThinkingInfo = defaults.thinking;
+    if (Array.isArray(defaults.voices) && defaults.voices.length) {
+      voiceCatalog = defaults.voices;
+    }
+    if (!localStorage.getItem('lite_voice_name') && defaults.default_voice) {
+      selectedVoiceName = normalizeUiVoiceName(defaults.default_voice);
+    }
+    if (localStorage.getItem('lite_affective_dialog') === null &&
+        typeof defaults.affective_dialog === 'boolean') {
+      selectedAffectiveDialog = defaults.affective_dialog;
+    }
+    populateVoiceSelect();
     mapsEmbedKey = defaults.maps_embed_key || '';
     recordingAvailable = !!defaults.recording_available;
     updateRecordBtn();
     if (defaults.video_sources) {
       agentVideoSources = Object.assign({}, agentVideoSources, defaults.video_sources);
-      if (defaults.spot_simulated) {
-        const spotOpt = agentDropdown &&
-          Array.from(agentDropdown.querySelectorAll('.agent-option'))
-            .find(o => o.dataset.agent === 'spot');
-        if (spotOpt && !/sim/i.test(spotOpt.textContent)) {
-          spotOpt.textContent = spotOpt.textContent.trim() + ' (webcam sim)';
-        }
-      }
     }
-    // Server-chosen default agent (DEFAULT_AGENT env, "spot" by default).
+    // Server-chosen default agent (DEFAULT_AGENT env, "robot" by default).
     // Only applied before a session starts so a live run is never switched.
     if (defaults.default_agent && typeof selectedAgentName !== 'undefined' &&
         !(typeof geminiClient !== 'undefined' && geminiClient.isConnected())) {
       selectAgent(defaults.default_agent);
+      videoSource = videoSourceForAgent(selectedAgentName);
     }
     // Dynamically rebuild the model dropdown based on available server models
     if (defaults.available_models && modelDropdown) {
@@ -464,7 +665,11 @@ async function initServerDefaults() {
     if (!localModel ||
       (defaults.available_models &&
         !defaults.available_models.includes(localModel))) {
-      selectedModel = defaults.model;
+      selectedModel =
+        defaults.default_model ||
+        defaults.model ||
+        (ENDPOINT_MODELS[selectedEndpointType] &&
+          ENDPOINT_MODELS[selectedEndpointType][0].model);
       localStorage.setItem('lite_model', selectedModel);
     } else {
       selectedModel = localModel;
@@ -771,6 +976,7 @@ function updateTokenUsage(tu) {
 }
 
 let mediaHandler = new MediaHandler();
+window.__getRobotSpeechState = () => mediaHandler.getPlaybackSpeechState();
 let audioFlushPending = false;
 mediaHandler.onBargeIn = () => {
   if (geminiClient && geminiClient.isConnected()) {
@@ -858,7 +1064,6 @@ let geminiClient = new GeminiClient({
     setTimeout(() => updateRecordBtn(), 0);
     if (modelSelectorBtn) modelSelectorBtn.disabled = true;
     if (audioToggleBtn) audioToggleBtn.disabled = true;
-    if (agentSelectorBtn) agentSelectorBtn.disabled = true;
 
     // Apply the current video source mode
     applyVideoSource(videoSource);
@@ -899,6 +1104,10 @@ let geminiClient = new GeminiClient({
     setTimeout(() => updateRecordBtn(), 0);
     console.log('WS Closed:', e);
     activeThinkingLevel = null;
+    activeSessionScenarioId = null;
+    if (typeof updateScenarioReconnectBanner === 'function') {
+      updateScenarioReconnectBanner();
+    }
     renderThinkingStatus();
     statusLabel.className = 'status-label disconnected';
     statusLabel.textContent = 'Disconnected';
@@ -918,10 +1127,11 @@ updateMicUI();
 
 // --- Plan panel (driven by update_plan OR automatic live tool-step tracking) ---
 
-let agentVideoSources = { human: 'computer', spot: 'spot', tinybot: 'tinybot' };
+let agentVideoSources = { robot: 'computer' };
 
 function videoSourceForAgent(agent) {
-  return agentVideoSources[agent] || (agent === 'human' ? 'computer' : agent);
+  const norm = normalizeAgentName(agent);
+  return agentVideoSources[norm] || 'computer';
 }
 
 // Meta / silent tools that should NOT appear as standalone steps in auto tool-step mode.
@@ -933,13 +1143,13 @@ const TOOL_STEP_EXCLUDED = new Set([
   'retry_step',
   'send_message',
   'clear_overlay',
+  'talk_motion',
 ]);
 
 // Physical embodiment tools where the Stop button remains relevant in tool-step mode.
 const EMBODIMENT_STEP_TOOLS = new Set([
   'detect', 'pick', 'place', 'navigate', 'drive', 'look', 'stand', 'sit',
-  'stow', 'wait_for_pick_up', 'run_instruction', 'turn_head_to_uv',
-  'move_absolute', 'move_relative',
+  'stow', 'wait_for_pick_up',
 ]);
 
 let userTurnSeq = 0;
@@ -1015,6 +1225,12 @@ function formatAutoToolStep(entry) {
       ? `🗺️ google_maps_search(${q}) — 搜索地图与周边地点`
       : `🗺️ google_maps_search(${q}) — Search Google Maps`;
   }
+  if (name === 'search_knowledge_base') {
+    const q = qStr(a.query);
+    return zh
+      ? `📖 search_knowledge_base(${q}) — 检索业务场景知识库`
+      : `📖 search_knowledge_base(${q}) — Query scenario RAG`;
+  }
   if (name === 'get_place_photos') {
     const q = qStr(a.place_name || a.place_id);
     return zh
@@ -1049,6 +1265,10 @@ function formatAutoToolStep(entry) {
   if (name === 'make_gesture') {
     const g = qStr(a.gesture);
     return zh ? `👋 make_gesture(${g}) — 执行动作手势` : `👋 make_gesture(${g}) — Perform gesture`;
+  }
+  if (name === 'talk_motion') {
+    const st = qStr(a.style || 'explain');
+    return zh ? `💬 talk_motion(${st}) — 说话伴随肢体微动` : `💬 talk_motion(${st}) — Co-speech motion`;
   }
   if (name === 'detect') {
     const q = qStr(a.instruction);
@@ -1096,7 +1316,7 @@ function renderToolSteps() {
 
   panel.classList.remove('hidden');
   const badge = document.getElementById('plan-agent');
-  if (badge && !entries.some(e => e.agent === 'er2')) {
+  if (badge && !entries.some(e => e.agent === 'er2' || e.agent === 'hydrogen')) {
     badge.classList.add('hidden');
   }
   const statusEl = document.getElementById('plan-status');
@@ -1238,9 +1458,10 @@ function onToolStarted(msg) {
     const label = TOOL_STEP_EXCLUDED.has(msg.name)
       ? `${msg.name}(${_shortArg(JSON.stringify(msg.args || {}), 40)})`
       : formatAutoToolStep({ name: msg.name, args: msg.args || {}, state: 'running', result: null });
+    const prefix = msg.agent === 'hydrogen' ? '🤖 Hydrogen · ' : (msg.agent === 'er2' ? '🤖 ER2 · ' : '🔧 ');
     const rowEl = appendMessage(
       'tool_call tool_call_pending',
-      `${msg.agent === 'er2' ? '🤖 ER2 · ' : '🔧 '}[${num}] ⏳ ${label}…`
+      `${prefix}[${num}] ⏳ ${label}…`
     );
     pendingToolRows.set(id, { rowEl, num });
   }
@@ -1335,15 +1556,16 @@ function onToolCompletedForPlan(msg) {
   renderToolSteps();
 }
 
-// Composite "Live + ER2" mode: make it obvious that the ER2 planner (not the
-// Live voice model) plans, executes and tracks the robot task.
+// Composite "Live + Robotics Planner" mode: make it obvious that the ER2 /
+// Hydrogen planner (not the Live voice model) plans, executes and tracks the robot task.
 function renderEr2Status(msg) {
   const badge = document.getElementById('plan-agent');
   const model = (msg.model || 'ER2').replace(/^models\//, '');
+  const tag = msg.planner_label || (/hydrogen/i.test(model) ? 'Hydrogen' : 'ER2');
   let text = '', line = '';
   if (msg.state === 'started') {
-    text = '🤖 ER2 planning…';
-    line = `🤖 ER2 planner (${model}) took over the task: “${msg.instruction || ''}”`;
+    text = `🤖 ${tag} planning…`;
+    line = `🤖 ${tag} planner (${model}) took over the task: “${msg.instruction || ''}”`;
     // Clear any stale steps from an earlier plan before showing the header.
     planState = {
       ...createEmptyPlanState(),
@@ -1367,13 +1589,13 @@ function renderEr2Status(msg) {
     const hud = document.getElementById('plan-hud');
     if (hud) hud.classList.add('hidden');
   } else if (msg.state === 'executing') {
-    text = '🤖 ER2 executing';
-    line = `🤖 ER2 planned ${msg.steps || ''} steps and is executing / tracking them`;
+    text = `🤖 ${tag} executing`;
+    line = `🤖 ${tag} planned ${msg.steps || ''} steps and is executing / tracking them`;
   } else if (msg.state === 'finished') {
     const r = msg.result || {};
     const ok = r.status === 'done';
-    text = ok ? '🤖 ER2 ✓ done' : `🤖 ER2 ✗ ${r.status || 'stopped'}`;
-    line = `🤖 ER2 finished: ${r.status} (${r.steps_done}/${r.steps_total} steps, ${r.duration_s}s) → result handed to the Live model`;
+    text = ok ? `🤖 ${tag} ✓ done` : `🤖 ${tag} ✗ ${r.status || 'stopped'}`;
+    line = `🤖 ${tag} finished: ${r.status} (${r.steps_done}/${r.steps_total} steps, ${r.duration_s}s) → result handed to the Live model`;
     if (planState.mode === 'plan') {
       planState.status = ok ? 'done' : 'failed';
       planState.turnClosed = true;
@@ -1675,7 +1897,7 @@ function applyVideoSource(source) {
       videoContainer.classList.remove('spot-aspect');
     } else {
       videoContainer.classList.remove('atari-aspect');
-      videoContainer.classList.toggle('spot-aspect', source === 'spot');
+      videoContainer.classList.toggle('spot-aspect', source === 'robot');
     }
 
     // Show robot cam (stitched MJPEG from camera poller)
@@ -1691,57 +1913,17 @@ function applyVideoSource(source) {
   }
 }
 
-// --- Agent Selector Click Bindings ---
-if (agentSelectorBtn) {
-  agentSelectorBtn.onclick = (e) => {
-    e.stopPropagation();
-    agentDropdown.classList.toggle('hidden');
-  };
-}
-
-document.addEventListener('click', (e) => {
-  if (agentDropdown && !agentDropdown.contains(e.target) &&
-    e.target !== agentSelectorBtn) {
-    agentDropdown.classList.add('hidden');
-  }
-});
-
-if (agentDropdown) {
-  agentDropdown.querySelectorAll('.agent-option').forEach(opt => {
-    opt.onclick = () => {
-      const agent = opt.dataset.agent;
-      selectAgent(agent);
-
-      applyVideoSource(videoSourceForAgent(agent));
-
-      agentDropdown.classList.add('hidden');
-    };
-  });
-}
-
 function selectAgent(type) {
+  const norm = normalizeAgentName(type);
   if (typeof selectedAgentName !== 'undefined') {
-    selectedAgentName = type;
+    selectedAgentName = norm;
   }
-  // The 3D twin models a quadruped with an arm — only meaningful for Spot.
   const twin = document.getElementById('robot-twin');
-  if (twin) twin.classList.toggle('hidden', type !== 'spot');
+  if (twin) twin.classList.toggle('hidden', norm !== 'robot');
   const twinSlot = document.getElementById('robot-twin-slot');
-  if (twinSlot) twinSlot.classList.toggle('hidden', type !== 'spot');
-
-  // Clear active state from all agent dropdown options
-  if (agentDropdown) {
-    agentDropdown.querySelectorAll('.agent-option')
-      .forEach(o => o.classList.remove('active'));
-    const activeOpt =
-      Array.from(agentDropdown.querySelectorAll('.agent-option'))
-        .find(o => o.dataset.agent === type);
-    if (activeOpt) {
-      activeOpt.classList.add('active');
-      if (agentSelectorLabel) {
-        agentSelectorLabel.textContent = activeOpt.textContent;
-      }
-    }
+  if (twinSlot) twinSlot.classList.toggle('hidden', norm !== 'robot');
+  if (agentSelectorLabel) {
+    agentSelectorLabel.textContent = '🤖 Robot';
   }
 }
 
@@ -1947,6 +2129,11 @@ function handleJsonMessage(msg) {
     } else {
       currentGeminiMessageDiv = appendMessage('gemini', msg.text);
     }
+    if (!selectedAudioEnabled && msg.text) {
+      window.dispatchEvent(new CustomEvent('robot-twin:speech-text', {
+        detail: { text: msg.text },
+      }));
+    }
   } else if (msg.type === 'gemini_thought') {
     // Gemini thought message breaks ack streak
     lastAckRow = null;
@@ -2006,6 +2193,7 @@ function handleJsonMessage(msg) {
       const result =
         msg.result !== undefined ? formatFunctionResult(msg.result) : '';
 
+      const agentPrefix = msg.agent === 'hydrogen' ? '🤖 Hydrogen · ' : (msg.agent === 'er2' ? '🤖 ER2 · ' : '🔧 ');
       let finalNode;
       if (result) {
         // Render as collapsible details
@@ -2015,7 +2203,7 @@ function handleJsonMessage(msg) {
 
         const summary = document.createElement('summary');
         summary.className = 'tool_call_summary';
-        summary.textContent = `${msg.agent === 'er2' ? '🤖 ER2 · ' : '🔧 '}[${displayNum}] ${desc.summary}`;
+        summary.textContent = `${agentPrefix}[${displayNum}] ${desc.summary}`;
         summary.title = `${msg.name}(${msg.args ? JSON.stringify(msg.args) : ''})`;
         details.appendChild(summary);
 
@@ -2027,7 +2215,7 @@ function handleJsonMessage(msg) {
       } else {
         const msgDiv = document.createElement('div');
         msgDiv.className = 'message tool_call';
-        msgDiv.textContent = `${msg.agent === 'er2' ? '🤖 ER2 · ' : '🔧 '}[${displayNum}] ${desc.summary}`;
+        msgDiv.textContent = `${agentPrefix}[${displayNum}] ${desc.summary}`;
         finalNode = msgDiv;
       }
 
@@ -2059,14 +2247,23 @@ function handleJsonMessage(msg) {
           renderPlan(accepted);
         }
       } else {
-        onToolCompletedForPlan(msg);
-        recordToolVisual(msg);
-        renderRichToolCard(msg);
-        // 3D robot twin + animated camera FX (pick/place/detect).
-        window.dispatchEvent(new CustomEvent('robot-twin:tool', {
-          detail: { name: msg.name, args: msg.args || {}, result: msg.result },
-        }));
-        startToolFx(msg);
+        const resObj = (msg.result && typeof msg.result === 'object') ? msg.result : null;
+        const quietlySuppressed = Boolean(
+          resObj && resObj.executed === false &&
+          (resObj.status === 'stayed_in_place' || resObj.status === 'skipped' || resObj.status === 'ignored')
+        );
+        if (!quietlySuppressed) {
+          onToolCompletedForPlan(msg);
+          if (msg.name !== 'talk_motion') {
+            recordToolVisual(msg);
+          }
+          renderRichToolCard(msg);
+          // 3D robot twin + animated camera FX (pick/place/detect).
+          window.dispatchEvent(new CustomEvent('robot-twin:tool', {
+            detail: { name: msg.name, args: msg.args || {}, result: msg.result },
+          }));
+          startToolFx(msg);
+        }
       }
 
       if (msg.name === 'run_instruction') {
@@ -2760,6 +2957,10 @@ function drawToolTelemetryOverlay(ctx, rect, labelBoxes) {
   } else if (name === 'draw_points') {
     const pts = Array.isArray(a.points) ? a.points : [];
     badgeText = `📍 draw_points(${pts.length} pts${a.connect ? ', connect=true' : ''})`;
+  } else if (name === 'search_knowledge_base') {
+    const org = r.organization || a.category || 'Scenario';
+    const hits = Array.isArray(r.matches) ? r.matches.length : 0;
+    badgeText = `📖 ${org} · RAG("${a.query || ''}") → ${hits} ${hits === 1 ? 'hit' : 'hits'}`;
   } else {
     badgeText = `🔧 ${name}(${JSON.stringify(a)})`;
   }
@@ -2869,8 +3070,11 @@ function redrawOverlay() {
   }
 }
 
-// Keep markers aligned when the layout or the video geometry changes.
+// Keep markers aligned when the layout or the video geometry changes (including 50:50 split & chat sidebar toggle).
 window.addEventListener('resize', redrawOverlay);
+if (overlayCanvas && overlayCanvas.parentElement && typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(() => redrawOverlay()).observe(overlayCanvas.parentElement);
+}
 if (videoPreview) videoPreview.addEventListener('loadedmetadata', redrawOverlay);
 if (robotCamImg) robotCamImg.addEventListener('load', redrawOverlay);
 
@@ -2932,6 +3136,22 @@ function describeToolCall(msg) {
       summary: `${icon} ${name}(${q(a.query || '')}) → ${srcs.length} source${srcs.length === 1 ? '' : 's'}${lat}`,
       open: true,
       argsText: `${r.answer || ''}${srcText ? '\n\nSources:\n' + srcText : ''}`.trim(),
+    };
+  }
+  if (name === 'search_knowledge_base') {
+    if (r.error) {
+      return { summary: `📖 search_knowledge_base(${q(a.query || '')}) ✗ ${r.error}`, open: true, argsText: '' };
+    }
+    const matches = Array.isArray(r.matches) ? r.matches : [];
+    const org = r.badge || r.organization || '';
+    const lat = Number.isFinite(Number(r.latency_ms)) ? ` · ${r.latency_ms}ms` : '';
+    const bodyLines = matches.map((m, i) =>
+      `${i + 1}. [${m.category || 'KB'}] ${m.title || ''}${m.location ? ' — 📍 ' + m.location : ''}\n   ${m.summary || ''}`
+    ).join('\n');
+    return {
+      summary: `📖 search_knowledge_base(${q(a.query || '')}) → ${matches.length} match${matches.length === 1 ? '' : 'es'}${org ? ' · ' + org : ''}${lat}`,
+      open: false,
+      argsText: bodyLines,
     };
   }
 
@@ -3005,6 +3225,20 @@ function describeToolCall(msg) {
   }
   if (name === 'send_message') {
     return { summary: `send_message(${a.target || 'user'}): ${a.message || ''}`, open: false, argsText: '' };
+  }
+  if (name === 'talk_motion') {
+    const st = a.style || r.style || 'explain';
+    if (r.error) {
+      return { summary: `💬 talk_motion(${q(st)}) ✗ ${r.error}`, open: false, argsText: '' };
+    }
+    return { summary: `💬 talk_motion(${q(st)})`, open: false, argsText: '' };
+  }
+  if (name === 'make_gesture') {
+    const g = a.gesture || r.gesture || '';
+    if (r.error) {
+      return { summary: `👋 make_gesture(${q(g)}) ✗ ${r.error}`, open: false, argsText: '' };
+    }
+    return { summary: `👋 make_gesture(${q(g)})`, open: false, argsText: '' };
   }
   return { summary: `${name}(${rawArgs})`, open: true, argsText: '' };
 }
@@ -3148,8 +3382,18 @@ connectBtn.onclick = async () => {
         use_tts: sessionCfg.use_tts,
         endpoint_type: sessionCfg.endpoint_type,
         thinking_level: pendingThinkingLevel(sessionCfg.model),
+        scenario: selectedScenarioId,
+        voice_name: selectedVoiceName,
+        affective_dialog: selectedAffectiveDialog,
       };
       activeThinkingLevel = connParams.thinking_level;
+      activeSessionScenarioId = selectedScenarioId;
+      activeSessionVoiceName = selectedVoiceName;
+      activeSessionAffectiveDialog = selectedAffectiveDialog;
+      if (typeof updateScenarioReconnectBanner === 'function') {
+        updateScenarioReconnectBanner();
+      }
+      updateVoiceReconnectBanner();
       renderThinkingStatus();
       geminiClient.connect(connParams);
     } catch (error) {
@@ -3239,7 +3483,6 @@ function resetUI() {
   connectBtn.title = 'Connect to Agent';
   if (modelSelectorBtn) modelSelectorBtn.disabled = false;
   if (audioToggleBtn) audioToggleBtn.disabled = false;
-  if (agentSelectorBtn) agentSelectorBtn.disabled = false;
   updateAudioUI();
 
   mediaHandler.stopAudio();
@@ -3261,6 +3504,9 @@ function resetUI() {
   lastUserRequestText = '';
   userTurnSeq = 0;
   awaitingToolsForTurnSeq = -1;
+  activeSessionVoiceName = null;
+  activeSessionAffectiveDialog = null;
+  updateVoiceReconnectBanner();
 }
 
 // --- Settings Modal and Theme Toggle ---
@@ -3271,7 +3517,7 @@ let closeModalBtn = document.getElementById('close-modal-btn');
 let themeRadios = document.querySelectorAll('input[name="theme"]');
 let modalTabs = document.querySelectorAll('.modal-sidebar li[data-tab]');
 
-let selectedAgentName = 'spot';  // Track the currently selected agent
+let selectedAgentName = 'robot';  // Active robot embodiment
 
 // Tab switching
 modalTabs.forEach(tab => {
@@ -3283,13 +3529,23 @@ modalTabs.forEach(tab => {
       .forEach(p => p.classList.add('hidden'));
     document.getElementById(`modal-panel-${tabName}`)
       .classList.remove('hidden');
+    if (tabName === 'scenario' && typeof loadScenariosCatalog === 'function') {
+      loadScenariosCatalog();
+    } else if (tabName === 'config') {
+      loadAgentConfig(selectedAgentName, selectedModel);
+    }
   };
 });
 
 // Fetch and display agent config
-async function loadAgentConfig(name, model) {
+let agentConfigLoaded = false;
+
+async function loadAgentConfig(name = selectedAgentName, model = selectedModel) {
+  if (!name) return;
+  const updBtn = document.getElementById('update-prompt-btn');
+  if (updBtn && !agentConfigLoaded) updBtn.disabled = true;
   try {
-    let url = `/api/agent_config/${encodeURIComponent(name)}?endpoint_type=${encodeURIComponent(selectedEndpointType)}`;
+    let url = `/api/agent_config/${encodeURIComponent(name)}?endpoint_type=${encodeURIComponent(selectedEndpointType)}&scenario=${encodeURIComponent(selectedScenarioId || 'default')}`;
     if (model) {
       url += `&model=${encodeURIComponent(model)}`;
     }
@@ -3297,17 +3553,28 @@ async function loadAgentConfig(name, model) {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const cfg = await resp.json();
 
+    if (Array.isArray(cfg.voices) && cfg.voices.length) {
+      voiceCatalog = cfg.voices;
+    }
+    populateVoiceSelect();
+    updateVoiceReconnectBanner();
+
+    const titleLabel = cfg.name === 'robot' ? 'Robot' : cfg.name;
     document.getElementById('config-title').textContent =
-      `${cfg.name} Agent Config`;
+      `${titleLabel} Agent Config`;
     const sessionCfg = getResolvedSessionConfig();
     document.getElementById('config-model').textContent = sessionCfg.model;
     document.getElementById('config-modality').textContent =
       sessionCfg.response_modality;
     document.getElementById('config-tts').textContent =
       sessionCfg.use_tts ? 'Enabled' : 'Disabled';
-    document.getElementById('config-tts-voice').textContent = cfg.tts_voice;
+    renderVoiceProfileMeta();
     document.getElementById('config-endpoint').textContent = cfg.endpoint_type;
     document.getElementById('config-service').textContent = cfg.service_address;
+    const resetBtnEl = document.getElementById('reset-prompt-btn');
+    if (resetBtnEl) {
+      resetBtnEl.disabled = !(cfg.is_modified || selectedVoiceName !== 'Puck' || !selectedAffectiveDialog);
+    }
 
     // Tools
     const toolsDiv = document.getElementById('config-tools');
@@ -3340,6 +3607,8 @@ async function loadAgentConfig(name, model) {
       cfg.heartbeat_min_delay_seconds !== undefined ? cfg.heartbeat_min_delay_seconds : '';
     document.getElementById('config-use-event-driven-heartbeat').checked =
       !!cfg.use_event_driven_heartbeat;
+    agentConfigLoaded = true;
+    if (updBtn) updBtn.disabled = false;
 
   } catch (e) {
     console.error('Failed to load agent config:', e);
@@ -3364,6 +3633,12 @@ if (settingsBtn) {
 let updatePromptBtn = document.getElementById('update-prompt-btn');
 if (updatePromptBtn) {
   updatePromptBtn.onclick = async () => {
+    // Guard against submitting uninitialized DOM defaults (e.g. an unchecked
+    // heartbeat checkbox) before loadAgentConfig() has populated the form.
+    if (!agentConfigLoaded) {
+      await loadAgentConfig(selectedAgentName, selectedModel);
+      if (!agentConfigLoaded) return;
+    }
     const newDeveloperPrompt =
       document.getElementById('config-developer-prompt') ? document.getElementById('config-developer-prompt').value : '';
     const newHeartbeatText =
@@ -3389,6 +3664,8 @@ if (updatePromptBtn) {
           heartbeat_interval_seconds: heartbeatInterval !== '' ? parseFloat(heartbeatInterval) : null,
           heartbeat_min_delay_seconds: heartbeatMinDelay !== '' ? parseFloat(heartbeatMinDelay) : null,
           use_event_driven_heartbeat: useEventDrivenHeartbeat,
+          voice_name: selectedVoiceName,
+          affective_dialog: selectedAffectiveDialog,
         }),
       });
       const data = await resp.json();
@@ -3422,6 +3699,12 @@ if (resetPromptBtn) {
       });
       const data = await resp.json();
       if (data.success) {
+        selectedVoiceName = normalizeUiVoiceName(data.voice_name || 'Puck');
+        selectedAffectiveDialog = data.affective_dialog !== false;
+        localStorage.setItem('lite_voice_name', selectedVoiceName);
+        localStorage.setItem('lite_affective_dialog', String(selectedAffectiveDialog));
+        populateVoiceSelect();
+        updateVoiceReconnectBanner();
         resetPromptBtn.textContent = 'Reset ✅';
         setTimeout(() => {
           loadAgentConfig(selectedAgentName, selectedModel);
@@ -3442,6 +3725,7 @@ if (resetPromptBtn) {
 
 if (closeModalBtn) {
   closeModalBtn.onclick = () => {
+    stopVoicePreview();
     settingsModal.classList.add('hidden');
   };
 }
@@ -3449,6 +3733,7 @@ if (closeModalBtn) {
 // Close modal on click outside
 window.onclick = (event) => {
   if (event.target === settingsModal) {
+    stopVoicePreview();
     settingsModal.classList.add('hidden');
   }
 };
@@ -3470,6 +3755,7 @@ function applyTheme(theme) {
   const tbtn = document.getElementById('themeToggleBtn');
   if (tbtn) tbtn.title = theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
   themeRadios.forEach(r => { r.checked = r.value === theme; });
+  window.dispatchEvent(new CustomEvent('robot-twin:theme', { detail: { theme } }));
 }
 
 // Header light/dark toggle (same storage as the Settings radios).
@@ -3500,6 +3786,92 @@ themeRadios.forEach(radio => {
     sel.onchange = () => {
       if (!sel.disabled) saveThinkingLevel(selectedModel, sel.value);
       renderThinkingStatus();
+    };
+  }
+}
+
+// --- Human Voice selector, Preview button & Affective Expressiveness toggle ---
+{
+  populateVoiceSelect();
+  const voiceSel = document.getElementById('config-voice-select');
+  if (voiceSel) {
+    voiceSel.onchange = () => {
+      stopVoicePreview();
+      selectedVoiceName = normalizeUiVoiceName(voiceSel.value);
+      localStorage.setItem('lite_voice_name', selectedVoiceName);
+      renderVoiceProfileMeta();
+      updateVoiceReconnectBanner();
+      const resetBtnEl = document.getElementById('reset-prompt-btn');
+      if (resetBtnEl) resetBtnEl.disabled = false;
+      persistVoiceSettingsToServer();
+    };
+  }
+
+  const affChk = document.getElementById('config-affective-dialog');
+  if (affChk) {
+    affChk.onchange = () => {
+      selectedAffectiveDialog = !!affChk.checked;
+      localStorage.setItem('lite_affective_dialog', String(selectedAffectiveDialog));
+      renderVoiceProfileMeta();
+      updateVoiceReconnectBanner();
+      const resetBtnEl = document.getElementById('reset-prompt-btn');
+      if (resetBtnEl) resetBtnEl.disabled = false;
+      persistVoiceSettingsToServer();
+    };
+  }
+
+  const previewBtn = document.getElementById('preview-voice-btn');
+  if (previewBtn) {
+    previewBtn.onclick = async () => {
+      if (previewAudioEl) {
+        stopVoicePreview();
+        return;
+      }
+      const voice = normalizeUiVoiceName(selectedVoiceName);
+      previewBtn.disabled = true;
+      previewBtn.textContent = '⏳ Loading…';
+      try {
+        const resp = await fetch(`/api/voice_preview?voice=${encodeURIComponent(voice)}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const audio = new Audio(blobUrl);
+        previewAudioEl = audio;
+        previewBtn.disabled = false;
+        previewBtn.textContent = '⏹ Stop';
+        audio.onended = () => {
+          URL.revokeObjectURL(blobUrl);
+          if (previewAudioEl === audio) stopVoicePreview();
+        };
+        audio.onerror = () => {
+          URL.revokeObjectURL(blobUrl);
+          if (previewAudioEl === audio) stopVoicePreview();
+        };
+        await audio.play();
+      } catch (e) {
+        console.warn('Voice preview failed:', e);
+        stopVoicePreview();
+        previewBtn.textContent = '⚠️ Retry';
+        setTimeout(() => {
+          if (!previewAudioEl) previewBtn.textContent = '🔊 Preview';
+        }, 1800);
+      }
+    };
+  }
+
+  const voiceReconnBtn = document.getElementById('voice-reconnect-btn');
+  if (voiceReconnBtn) {
+    voiceReconnBtn.onclick = () => {
+      stopVoicePreview();
+      if (settingsModal) settingsModal.classList.add('hidden');
+      if (geminiClient.isConnected()) {
+        geminiClient.disconnect();
+        setTimeout(() => {
+          if (connectBtn && !geminiClient.isConnected()) connectBtn.click();
+        }, 320);
+      } else if (connectBtn) {
+        connectBtn.click();
+      }
     };
   }
 }
@@ -3551,14 +3923,6 @@ document.addEventListener('keydown', (e) => {
         // Send stop command
         geminiClient.sendText('stop');
       }
-      break;
-    case '1':
-      selectAgent('human');
-      applyVideoSource('computer');
-      break;
-    case '2':
-      selectAgent('spot');
-      applyVideoSource(videoSourceForAgent('spot'));
       break;
     case 't':
     case 'T':
@@ -3843,6 +4207,64 @@ function appendPhotoCard(r) {
   _appendCard(card);
 }
 
+function appendKnowledgeCard(r) {
+  const sid = r.scenario || '';
+  const themeCls = sid === 'cymbal_hospital' ? ' kb-hospital'
+    : sid === 'cymbal_bank' ? ' kb-bank' : '';
+  const matches = Array.isArray(r.matches) ? r.matches : [];
+  const isGuardBlock = r.grounded === false || matches.length === 0;
+  const card = _el('div', 'rich-card kb-card' + themeCls + (isGuardBlock ? ' kb-card-ungrounded' : ''));
+  const head = _el('div', 'rich-head');
+  const icon = isGuardBlock ? '🛡️' : (sid === 'cymbal_hospital' ? '🏥' : sid === 'cymbal_bank' ? '🏦' : '📖');
+  head.appendChild(_el('span', 'rich-icon', icon));
+  const orgTitle = (r.organization ? `${r.organization} · RAG Grounding` : 'Scenario RAG Lookup');
+  head.appendChild(_el('span', 'rich-title', orgTitle));
+  const modeTag = r.retrieval_mode === 'hybrid_vector_bm25' ? 'Hybrid RRF' : 'BM25 RAG';
+  const badgeText = isGuardBlock
+    ? 'Out-of-KB Guard · 0 matches'
+    : `${modeTag} · ${matches.length} match${matches.length === 1 ? '' : 'es'}`;
+  head.appendChild(_el('span', 'kb-card-badge' + (isGuardBlock ? ' kb-badge-guard' : ''), badgeText));
+  card.appendChild(head);
+  if (r.query) {
+    card.appendChild(_el('div', 'rich-sub', `🔎 “${r.query}”`));
+  }
+  const itemsWrap = _el('div', 'kb-card-items');
+  if (isGuardBlock) {
+    itemsWrap.appendChild(_el(
+      'div',
+      'kb-empty-guard',
+      'Not found in the active RAG knowledge base — ungrounded fabrication blocked.'
+    ));
+  } else {
+    matches.slice(0, 3).forEach((m) => {
+      const item = _el('div', 'kb-card-item');
+      const itemHead = _el('div', 'kb-item-head');
+      if (m.id) itemHead.appendChild(_el('span', 'kb-item-id', `[${m.id}]`));
+      if (m.category) itemHead.appendChild(_el('span', 'kb-item-cat', m.category));
+      itemHead.appendChild(_el('span', 'kb-item-title', m.title || 'Knowledge Entry'));
+      item.appendChild(itemHead);
+      if (m.location || m.waypoint) {
+        const meta = _el('div', 'kb-item-meta');
+        if (m.location) meta.appendChild(_el('span', 'kb-meta-pill', `📍 ${m.location}`));
+        if (m.waypoint) meta.appendChild(_el('span', 'kb-meta-pill', `🧭 ${m.waypoint}`));
+        item.appendChild(meta);
+      }
+      const text = m.summary || (m.content ? String(m.content).slice(0, 180) : '');
+      if (text) item.appendChild(_el('div', 'kb-item-summary', text));
+      itemsWrap.appendChild(item);
+    });
+    if (Array.isArray(r.unmatched_query_terms) && r.unmatched_query_terms.length > 0) {
+      itemsWrap.appendChild(_el(
+        'div',
+        'kb-unmatched-note',
+        `⚠️ Unmatched query terms excluded from grounding: ${r.unmatched_query_terms.join(', ')}`
+      ));
+    }
+  }
+  card.appendChild(itemsWrap);
+  _appendCard(card);
+}
+
 function renderRichToolCard(msg) {
   const r = (msg && msg.result && typeof msg.result === 'object') ? msg.result : null;
   if (!r || r.error) return;
@@ -3854,10 +4276,669 @@ function renderRichToolCard(msg) {
       appendMapCard('📍 You are here', [{ q, name: r.place_description ? r.place_description.split(/[。.,，]/)[0] : q, zoom: 16, uri: r.google_maps_url }], q);
     } else if (msg.name === 'get_place_photos' && Array.isArray(r.photos) && r.photos.length) {
       appendPhotoCard(r);
+    } else if (msg.name === 'search_knowledge_base' && (Array.isArray(r.matches) || r.grounded === false)) {
+      appendKnowledgeCard(r);
     }
   } catch (e) {
     console.warn('rich card failed', e);
   }
+}
+
+// --- Business Scenario, Role Persona & RAG Knowledge Base UI ---------------
+let selectedScenarioTopic = 'ALL';
+let modalSampleOffset = 0;
+
+const SCENARIO_UI_PLACEHOLDERS = {
+  cymbal_hospital: {
+    filter: '🔍 Search hospital guidance & wayfinding entries (e.g., blood test lab, pharmacy pickup, X-ray/MRI floor, QR check-in, quiet lounge, wheelchair, parking)...',
+    persona: 'e.g. You are the witty, warm atrium concierge robot in the 1F Atrium of Cymbal Hospital. Welcome visitors cheerfully, help with check-in, staff booking, and wayfinding, and ease waiting jitters...',
+    kb: '### 4F Evening Acoustic Harp Hour\nSoft live acoustic harp music plays in the 4F Botanical Healing Atrium every Wednesday & Friday from 15:00–16:00 to help waiting visitors unwind.\n\n### Free Metro Accessibility Shuttle\nWheelchair-accessible shuttle departs Medical Center Station every 15 minutes straight to the 1F South Canopy.',
+  },
+  cymbal_bank: {
+    filter: '🔍 Search 120 banking RAG entries (e.g., R2 wealth, Large CD, 100k cash, SWIFT wire, mortgage, safe deposit box)...',
+    persona: 'e.g. You are the dedicated VIP Private Wealth greeter robot in the West Wing Lounge of Cymbal Bank Flagship Branch. Escort Gold & Private clients courteously...',
+    kb: '### New-Client Steady Yield Offer\nFirst-time clients completing a risk assessment at Smart Kiosks can consult a Relationship Manager in the West Wing VIP Lounge.\n\n### Saturday Family Asset Allocation Briefing\nHeld Saturdays at 14:30 in the West Wing VIP Wealth Lounge covering low-volatility fixed-income & gold accumulation.',
+  },
+  default: {
+    filter: '🔍 Search custom knowledge entries...',
+    persona: 'e.g. You are the executive showroom concierge robot welcoming visitors, introducing demo zones, and assisting with tabletop handoffs...',
+    kb: '### Showroom Visiting Hours\nOpen Monday–Friday 09:30–18:00. Visitors can scan the QR badge at the 1F reception desk for guest Wi-Fi and passes.',
+  },
+};
+
+function _sampleQuestionForDoc(doc) {
+  const explicit = String((doc && doc.sample_question) || '').trim();
+  if (explicit) return explicit;
+  const cleanTitle = String((doc && doc.title) || 'this entry').replace(/…+$/, '').trim() || 'this entry';
+  if (cleanTitle.endsWith('?')) return cleanTitle;
+  return `What does the knowledge base state regarding ${cleanTitle}?`;
+}
+
+function _parseCustomKbPreview(rawText, scenarioId = selectedScenarioId) {
+  const raw = String(rawText || '').trim();
+  if (!raw) return [];
+  const blocks = /^#{1,3}\s+\S+/m.test(raw)
+    ? raw.split(/(?=^#{1,3}\s+\S+)/m)
+    : raw.split(/\n\s*\n+/);
+  const out = [];
+  const sidPrefix = String(scenarioId || 'kb').trim() || 'kb';
+  blocks.forEach((blk, idx) => {
+    const lines = blk.trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    if (!lines.length) return;
+    const first = lines[0].replace(/^#{1,3}\s*/, '').trim();
+    const title = lines.length > 1 ? first.slice(0, 72) : first.slice(0, 42);
+    const body = lines.length > 1 ? lines.slice(1).join('\n') : first;
+    const entry = {
+      id: `custom_${sidPrefix}_${idx + 1}`,
+      category: 'Custom Knowledge',
+      title,
+      location: '',
+      waypoint: '',
+      summary: body.replace(/\s+/g, ' ').slice(0, 180),
+      content: body,
+      is_custom: true,
+    };
+    entry.sample_question = _sampleQuestionForDoc(entry);
+    out.push(entry);
+  });
+  return out;
+}
+
+function _resolveScenarioTopics(sc, customDocs) {
+  const baseTopics = (sc && Array.isArray(sc.topic_guide)) ? sc.topic_guide : [];
+  const extras = Array.isArray(customDocs) ? customDocs : [];
+  if (!extras.length) return baseTopics;
+  const shortTitles = extras
+    .slice(0, 4)
+    .map(d => String(d.title || '').split(/\s*(?:[:(—]|–)\s*/)[0].trim())
+    .filter(Boolean);
+  const moreCnt = Math.max(0, extras.length - shortTitles.length);
+  const summary = `${extras.length} RAG ${extras.length === 1 ? 'entry' : 'entries'}: ${shortTitles.join(' · ')}${moreCnt > 0 ? ` (+${moreCnt} more)` : ''}`;
+  const groundedPrompts = extras.map(d => ({
+    doc_id: d.id,
+    doc_title: d.title || '',
+    location: d.location || '',
+    prompt: _sampleQuestionForDoc(d),
+  }));
+  const customTopic = {
+    category: 'Custom Knowledge',
+    icon: '📝',
+    doc_count: extras.length,
+    doc_ids: extras.map(d => d.id),
+    summary,
+    sample_prompts: groundedPrompts.map(gp => gp.prompt),
+    grounded_prompts: groundedPrompts,
+  };
+  return [customTopic].concat(baseTopics.filter(t => t.category !== 'Custom Knowledge'));
+}
+
+function _buildGroundedSampleBtn(gp, btnClass, iconPrefix, closeModal) {
+  const btn = _el('button', btnClass);
+  btn.type = 'button';
+  const promptText = String((gp && (gp.prompt || gp.text)) || '').trim();
+  const docId = String((gp && gp.doc_id) || '').trim();
+  const docTitle = String((gp && gp.doc_title) || '').trim();
+  btn.dataset.prompt = promptText;
+  if (docId) {
+    btn.dataset.docId = docId;
+    btn.appendChild(_el('span', 'sample-doc-id', `[${docId}]`));
+    btn.appendChild(document.createTextNode(' '));
+    btn.title = `1-to-1 Grounded in RAG Entry [${docId}]${docTitle ? ': ' + docTitle : ''}`;
+  }
+  btn.appendChild(document.createTextNode(`${iconPrefix ? iconPrefix + ' ' : ''}“${promptText}”`));
+  btn.onclick = () => _applyScenarioSamplePrompt(promptText, closeModal);
+  return btn;
+}
+
+function updateScenarioHeaderBadge() {
+  const btn = document.getElementById('scenarioBadgeBtn');
+  const txt = document.getElementById('scenarioBadgeText');
+  if (!btn || !txt) return;
+  const sc = scenarioCatalog.find(s => s.id === selectedScenarioId);
+  const customCnt = _parseCustomKbPreview(scenarioCustomKbMap[selectedScenarioId] || '', selectedScenarioId).length;
+  const totalCnt = (sc ? (sc.documents ? sc.documents.length : (sc.doc_count || 0)) : 0) + customCnt;
+  btn.classList.remove('scenario-active', 'scenario-hospital', 'scenario-bank');
+  if (selectedScenarioId === 'cymbal_hospital') {
+    btn.classList.add('scenario-active', 'scenario-hospital');
+    txt.textContent = totalCnt ? `🏥 Cymbal Hospital (${totalCnt})` : '🏥 Cymbal Hospital';
+  } else if (selectedScenarioId === 'cymbal_bank') {
+    btn.classList.add('scenario-active', 'scenario-bank');
+    txt.textContent = totalCnt ? `🏦 Cymbal Bank (${totalCnt})` : '🏦 Cymbal Bank';
+  } else if (customCnt > 0) {
+    btn.classList.add('scenario-active');
+    txt.textContent = `📖 Custom RAG (${customCnt})`;
+  } else {
+    txt.textContent = (sc && sc.badge && selectedScenarioId !== 'default') ? sc.badge : '🎭 Scenario';
+  }
+}
+
+function updateScenarioReconnectBanner() {
+  const banner = document.getElementById('scenario-reconnect-banner');
+  if (!banner) return;
+  const needsReconnect = geminiClient.isConnected() &&
+    activeSessionScenarioId !== null &&
+    activeSessionScenarioId !== selectedScenarioId;
+  banner.classList.toggle('hidden', !needsReconnect);
+}
+
+function openScenarioSettingsTab() {
+  if (!settingsModal) return;
+  settingsModal.classList.remove('hidden');
+  modalTabs.forEach(t => t.classList.remove('active'));
+  const scTab = document.getElementById('modal-tab-scenario');
+  if (scTab) scTab.classList.add('active');
+  document.querySelectorAll('.modal-panel').forEach(p => p.classList.add('hidden'));
+  const scPanel = document.getElementById('modal-panel-scenario');
+  if (scPanel) scPanel.classList.remove('hidden');
+  loadScenariosCatalog();
+}
+
+function _applyScenarioSamplePrompt(qText, closeModal = true) {
+  if (!qText || !textInput) return;
+  if (chatSidebar && chatSidebar.classList.contains('collapsed')) {
+    chatSidebar.classList.remove('collapsed');
+  }
+  textInput.value = qText;
+  if (closeModal && settingsModal) {
+    settingsModal.classList.add('hidden');
+  }
+  textInput.focus();
+}
+
+function renderScenarioKbList() {
+  const listEl = document.getElementById('scenario-kb-list');
+  const kbSec = document.getElementById('scenario-kb-section');
+  const kbHeading = document.getElementById('scenario-kb-heading');
+  const topicChipsEl = document.getElementById('scenario-topic-chips');
+  const sampleBoxEl = document.getElementById('scenario-sample-prompts');
+  const metaEl = document.getElementById('scenario-kb-result-meta');
+  const filterEl = document.getElementById('scenario-kb-filter');
+  const countPill = document.getElementById('scenario-doc-count-pill');
+  if (!listEl || !kbSec) return;
+
+  const sc = scenarioCatalog.find(s => s.id === selectedScenarioId) || { documents: [], topic_guide: [] };
+  const customDocs = _parseCustomKbPreview(scenarioCustomKbMap[selectedScenarioId] || '', selectedScenarioId);
+  const topics = _resolveScenarioTopics(sc, customDocs);
+  const allDocs = customDocs.concat(sc.documents || []);
+
+  if (countPill) {
+    if (allDocs.length) {
+      const baseTopicCnt = Array.isArray(sc.topic_guide) ? sc.topic_guide.length : 0;
+      const shownTopicCnt = customDocs.length ? topics.length : baseTopicCnt;
+      const topicPart = shownTopicCnt ? ` · ${shownTopicCnt} Topic${shownTopicCnt === 1 ? '' : 's'}` : '';
+      const customPart = customDocs.length ? ` (+${customDocs.length} custom)` : '';
+      countPill.textContent = `${allDocs.length} RAG Docs${topicPart}${customPart}`;
+    } else {
+      countPill.textContent = 'Zero Preset Overhead';
+    }
+  }
+  if (kbHeading) {
+    kbHeading.textContent = topics.length
+      ? `2. Explore ${topics.length} RAG-Derived Topic Scope${topics.length === 1 ? '' : 's'} & ${allDocs.length} RAG Entries`
+      : `2. Scenario RAG Knowledge Base (${allDocs.length} Entries)`;
+  }
+
+  if (!allDocs.length) {
+    kbSec.classList.add('hidden');
+    listEl.innerHTML = '';
+    if (topicChipsEl) topicChipsEl.innerHTML = '';
+    if (sampleBoxEl) { sampleBoxEl.classList.add('hidden'); sampleBoxEl.innerHTML = ''; }
+    if (metaEl) metaEl.textContent = '';
+    return;
+  }
+  kbSec.classList.remove('hidden');
+
+  // Count docs per category
+  const catCounts = {};
+  allDocs.forEach((d) => {
+    const c = d.category || 'General';
+    catCounts[c] = (catCounts[c] || 0) + 1;
+  });
+  if (selectedScenarioTopic !== 'ALL' && !catCounts[selectedScenarioTopic]) {
+    selectedScenarioTopic = 'ALL';
+    modalSampleOffset = 0;
+  }
+
+  // Render Topic Domain Filter Chips (topics already includes Custom Knowledge when present)
+  if (topicChipsEl) {
+    topicChipsEl.innerHTML = '';
+    if (topics.length > 0) {
+      const makeChip = (catKey, label, count) => {
+        const chip = _el('button', 'scenario-topic-chip' + (selectedScenarioTopic === catKey ? ' active' : ''));
+        chip.type = 'button';
+        chip.dataset.topic = catKey;
+        chip.appendChild(document.createTextNode(label + ' '));
+        chip.appendChild(_el('span', 'scenario-topic-chip-cnt', `(${count})`));
+        chip.onclick = () => {
+          if (selectedScenarioTopic !== catKey) {
+            selectedScenarioTopic = catKey;
+            modalSampleOffset = 0;
+          }
+          renderScenarioKbList();
+        };
+        return chip;
+      };
+      topicChipsEl.appendChild(makeChip('ALL', '✨ All Topics', allDocs.length));
+      topics.forEach((t) => {
+        const cnt = catCounts[t.category] || 0;
+        if (cnt > 0) {
+          topicChipsEl.appendChild(makeChip(t.category, `${t.icon || '📌'} ${t.category}`, cnt));
+        }
+      });
+    }
+  }
+
+  // Render Grounded Sample Prompts Box (100% derived from active RAG documents)
+  if (sampleBoxEl) {
+    sampleBoxEl.innerHTML = '';
+    if (topics.length > 0) {
+      sampleBoxEl.classList.remove('hidden');
+      const head = _el('div', 'scenario-sample-head');
+      const grid = _el('div', 'scenario-sample-grid');
+      if (selectedScenarioTopic === 'ALL') {
+        head.appendChild(_el(
+          'span',
+          'scenario-sample-title',
+          '💡 Grounded Sample Prompts (100% Derived from Active RAG Entries)'
+        ));
+        if (topics.length >= 6) {
+          const maxDepth = Math.max(...topics.map(t => (t.grounded_prompts || t.sample_prompts || []).length), 1);
+          const batchIdx = modalSampleOffset % maxDepth;
+          const cycBtn = _el('button', 'scenario-cycle-btn', `🔄 Set ${batchIdx + 1}/${maxDepth} · Next 6 ▸`);
+          cycBtn.type = 'button';
+          cycBtn.title = 'Cycle across grounded sample prompts from all RAG entries';
+          cycBtn.onclick = () => {
+            modalSampleOffset = (batchIdx + 1) % maxDepth;
+            renderScenarioKbList();
+          };
+          head.appendChild(cycBtn);
+          for (let k = 0; k < 6; k++) {
+            const t = topics[(k * 2 + batchIdx) % topics.length];
+            const gList = (Array.isArray(t.grounded_prompts) && t.grounded_prompts.length)
+              ? t.grounded_prompts
+              : (t.sample_prompts || []).map(p => ({ doc_id: '', doc_title: '', prompt: p }));
+            if (gList.length) {
+              const gp = gList[batchIdx % gList.length];
+              grid.appendChild(_buildGroundedSampleBtn(gp, 'scenario-sample-btn', t.icon || '💬', true));
+            }
+          }
+        } else {
+          const flat = [];
+          topics.forEach((t) => {
+            const gList = (Array.isArray(t.grounded_prompts) && t.grounded_prompts.length)
+              ? t.grounded_prompts
+              : (t.sample_prompts || []).map(p => ({ doc_id: '', doc_title: '', prompt: p }));
+            gList.forEach(gp => flat.push({ icon: t.icon || '💬', gp }));
+          });
+          const pageSize = 6;
+          const alignedStart = flat.length > 0 ? (Math.floor((modalSampleOffset % flat.length) / pageSize) * pageSize) : 0;
+          const shown = flat.slice(alignedStart, alignedStart + pageSize);
+          if (flat.length > pageSize) {
+            const cycBtn = _el('button', 'scenario-cycle-btn', `🔄 ${alignedStart + 1}–${alignedStart + shown.length} / ${flat.length} · Next ▸`);
+            cycBtn.type = 'button';
+            cycBtn.onclick = () => {
+              modalSampleOffset = (alignedStart + pageSize >= flat.length) ? 0 : (alignedStart + pageSize);
+              renderScenarioKbList();
+            };
+            head.appendChild(cycBtn);
+          }
+          shown.forEach(item => grid.appendChild(_buildGroundedSampleBtn(item.gp, 'scenario-sample-btn', item.icon, true)));
+        }
+        sampleBoxEl.appendChild(head);
+        sampleBoxEl.appendChild(_el(
+          'div',
+          'scenario-sample-desc',
+          'Every prompt below maps 1-to-1 to a real RAG entry [id]. Click a topic pill above for domain-specific prompts, or click any question to fill Chat:'
+        ));
+        sampleBoxEl.appendChild(grid);
+      } else {
+        const activeT = topics.find(t => t.category === selectedScenarioTopic);
+        if (activeT) {
+          const gList = (Array.isArray(activeT.grounded_prompts) && activeT.grounded_prompts.length)
+            ? activeT.grounded_prompts
+            : (activeT.sample_prompts || []).map(p => ({ doc_id: '', doc_title: '', prompt: p }));
+          const pageSize = 4;
+          const total = gList.length;
+          const alignedStart = total > 0 ? (Math.floor((modalSampleOffset % total) / pageSize) * pageSize) : 0;
+          const shown = gList.slice(alignedStart, alignedStart + pageSize);
+          const end = alignedStart + shown.length;
+          head.appendChild(_el(
+            'span',
+            'scenario-sample-title',
+            `${activeT.icon || '📌'} ${activeT.category} — Grounded Questions (${alignedStart + 1}–${end} of ${total})`
+          ));
+          if (total > pageSize) {
+            const cycBtn = _el('button', 'scenario-cycle-btn', `🔄 ${alignedStart + 1}–${end} / ${total} · Next ▸`);
+            cycBtn.type = 'button';
+            cycBtn.title = `Cycle through all ${total} grounded RAG questions in ${activeT.category}`;
+            cycBtn.onclick = () => {
+              modalSampleOffset = (alignedStart + pageSize >= total) ? 0 : (alignedStart + pageSize);
+              renderScenarioKbList();
+            };
+            head.appendChild(cycBtn);
+          }
+          sampleBoxEl.appendChild(head);
+          sampleBoxEl.appendChild(_el('div', 'scenario-sample-desc', activeT.summary || 'Derived strictly from RAG entries in this domain:'));
+          shown.forEach((gp) => {
+            grid.appendChild(_buildGroundedSampleBtn(gp, 'scenario-sample-btn', '💬', true));
+          });
+          sampleBoxEl.appendChild(grid);
+        }
+      }
+    } else {
+      sampleBoxEl.classList.add('hidden');
+    }
+  }
+
+  const kw = String((filterEl && filterEl.value) || '').trim().toLowerCase();
+  const filtered = allDocs.filter((d) => {
+    if (selectedScenarioTopic !== 'ALL' && d.category !== selectedScenarioTopic) {
+      return false;
+    }
+    if (!kw) return true;
+    return `${d.id || ''} ${d.category || ''} ${d.title || ''} ${d.location || ''} ${d.summary || ''} ${d.sample_question || ''}`
+      .toLowerCase()
+      .includes(kw);
+  });
+
+  if (metaEl) {
+    const scopeLabel = selectedScenarioTopic === 'ALL'
+      ? `across ${topics.length || 1} topic domain${topics.length === 1 ? '' : 's'}`
+      : `in "${selectedScenarioTopic}"`;
+    metaEl.textContent = kw
+      ? `Showing ${filtered.length} of ${allDocs.length} RAG entries matching "${kw}" ${scopeLabel}`
+      : `Showing ${filtered.length} of ${allDocs.length} RAG entries ${scopeLabel} (click any entry to inspect policy details, grounded prompt & waypoint)`;
+  }
+
+  listEl.innerHTML = '';
+  if (!filtered.length) {
+    listEl.appendChild(_el('div', 'config-help-text', 'No matching knowledge entries found. Try clearing the search filter or switching to All Topics.'));
+    return;
+  }
+  filtered.forEach((doc) => {
+    const det = _el('details', 'scenario-kb-item');
+    const sum = document.createElement('summary');
+    if (doc.id) {
+      sum.appendChild(_el('span', 'scenario-kb-id', `[${doc.id}]`));
+    }
+    if (doc.category) {
+      const shortCat = String(doc.category).split(/\s*\(/)[0].trim();
+      const catEl = _el('span', 'scenario-kb-cat', shortCat || doc.category);
+      catEl.title = doc.category;
+      sum.appendChild(catEl);
+    }
+    sum.appendChild(_el('span', 'scenario-kb-title', doc.title || 'Knowledge Entry'));
+    if (doc.location) {
+      const locEl = _el('span', 'scenario-kb-loc', `📍 ${doc.location}`);
+      locEl.title = doc.location;
+      sum.appendChild(locEl);
+    }
+    det.appendChild(sum);
+
+    const body = _el('div', 'scenario-kb-body');
+    body.appendChild(_el('div', '', doc.summary || doc.content || ''));
+    const qText = _sampleQuestionForDoc(doc);
+    body.appendChild(_el('div', 'scenario-kb-q', `💬 Grounded Prompt: “${qText}”`));
+    const actions = _el('div', 'scenario-kb-actions');
+    const wpInfo = doc.waypoint ? `🧭 Linked Waypoint: ${doc.waypoint}` : '';
+    actions.appendChild(_el('span', 'config-help-text', wpInfo));
+    const askBtn = _el('button', 'scenario-kb-ask-btn', '💬 Try Grounded Question');
+    askBtn.type = 'button';
+    askBtn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      _applyScenarioSamplePrompt(qText, true);
+    };
+    actions.appendChild(askBtn);
+    body.appendChild(actions);
+    det.appendChild(body);
+    listEl.appendChild(det);
+  });
+}
+
+function renderScenarioPanel() {
+  const grid = document.getElementById('scenario-cards');
+  if (!grid) return;
+  grid.innerHTML = '';
+
+  const fallbackList = scenarioCatalog.length ? scenarioCatalog : [
+    { id: 'default', name: 'Default (General)', subtitle: 'General embodied manipulation & voice assistant (no industry preset)', badge: '🤖 Default', organization: '', role: 'General Embodied Manipulation & Voice Assistant', persona_prompt: '', waypoints: [], documents: [] },
+  ];
+
+  fallbackList.forEach((sc) => {
+    const card = _el('button', 'scenario-card' + (sc.id === selectedScenarioId ? ' active' : ''));
+    card.type = 'button';
+    card.dataset.scenarioId = sc.id;
+    const top = _el('div', 'scenario-card-top');
+    top.appendChild(_el('span', 'scenario-card-title', sc.badge || sc.name));
+    const customCnt = _parseCustomKbPreview(scenarioCustomKbMap[sc.id] || '', sc.id).length;
+    const totalCnt = (sc.documents ? sc.documents.length : (sc.doc_count || 0)) + customCnt;
+    top.appendChild(_el('span', 'scenario-card-badge', totalCnt > 0 ? `${totalCnt} RAG Docs` : 'General'));
+    card.appendChild(top);
+    card.appendChild(_el('div', 'scenario-card-sub', sc.subtitle || sc.role || sc.name));
+    card.onclick = () => selectScenario(sc.id);
+    grid.appendChild(card);
+  });
+
+  const active = fallbackList.find(s => s.id === selectedScenarioId) || fallbackList[0];
+  const orgEl = document.getElementById('scenario-org-title');
+  const roleEl = document.getElementById('scenario-role-subtitle');
+  const personaEl = document.getElementById('scenario-persona-preview');
+  const wpWrap = document.getElementById('scenario-waypoints-wrap');
+  const wpChips = document.getElementById('scenario-waypoints-chips');
+  const filterInput = document.getElementById('scenario-kb-filter');
+  const cpInput = document.getElementById('scenario-custom-persona');
+  const kbInput = document.getElementById('scenario-custom-kb');
+  const uiHints = SCENARIO_UI_PLACEHOLDERS[selectedScenarioId] || SCENARIO_UI_PLACEHOLDERS.default;
+
+  if (filterInput) filterInput.placeholder = uiHints.filter;
+  if (cpInput) cpInput.placeholder = uiHints.persona;
+  if (kbInput) kbInput.placeholder = uiHints.kb;
+
+  if (orgEl) {
+    orgEl.textContent = active.organization || active.name || 'Default (General)';
+  }
+  if (roleEl) {
+    roleEl.textContent = active.role || 'General Embodied Manipulation & Voice Assistant (no industry persona or RAG preset)';
+  }
+  if (personaEl) {
+    const cleanMd = (s) => String(s || '').replace(/\*\*(.*?)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
+    const customP = String(scenarioCustomPersonaMap[selectedScenarioId] || '').trim();
+    if (customP) {
+      personaEl.textContent = `✨ Active Custom Role Persona:\n${cleanMd(customP)}`;
+    } else if (active.persona_prompt) {
+      personaEl.textContent = cleanMd(active.persona_prompt);
+    } else {
+      personaEl.textContent = 'No industry persona preset is active. Select "Cymbal Hospital" or "Cymbal Bank" above (or add custom role instructions & RAG entries below) to enable a venue-specific persona and grounded search_knowledge_base retrieval.';
+    }
+  }
+  if (wpWrap && wpChips) {
+    const wps = Array.isArray(active.waypoints) ? active.waypoints : [];
+    wpChips.innerHTML = '';
+    if (wps.length && selectedScenarioId !== 'default') {
+      wpWrap.classList.remove('hidden');
+      wps.forEach(w => wpChips.appendChild(_el('span', 'scenario-wp-chip', w)));
+    } else {
+      wpWrap.classList.add('hidden');
+    }
+  }
+  if (cpInput) cpInput.value = scenarioCustomPersonaMap[selectedScenarioId] || '';
+  if (kbInput) kbInput.value = scenarioCustomKbMap[selectedScenarioId] || '';
+
+  updateScenarioReconnectBanner();
+  renderScenarioKbList();
+}
+
+function _flashScenarioStatus(msg) {
+  const el = document.getElementById('scenario-save-status');
+  if (!el) return;
+  el.textContent = msg;
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => { el.textContent = ''; }, 2600);
+}
+
+function syncTwinScenario(scenarioId) {
+  const id = scenarioId || 'default';
+  window.__activeScenarioId = id;
+  document.body.setAttribute('data-scenario', id);
+  window.dispatchEvent(new CustomEvent('robot-twin:scenario', { detail: { scenarioId: id } }));
+}
+
+async function selectScenario(scenarioId) {
+  const prevScenario = selectedScenarioId;
+  selectedScenarioId = scenarioId || 'default';
+  localStorage.setItem('er2_scenario_id', selectedScenarioId);
+  if (prevScenario !== selectedScenarioId) {
+    selectedScenarioTopic = 'ALL';
+    modalSampleOffset = 0;
+    const filterEl = document.getElementById('scenario-kb-filter');
+    if (filterEl) filterEl.value = '';
+  }
+  updateScenarioHeaderBadge();
+  renderScenarioPanel();
+  syncTwinScenario(selectedScenarioId);
+  try {
+    const resp = await fetch('/api/scenarios', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scenario_id: selectedScenarioId }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      scenarioCustomPersonaMap = data.custom_persona || scenarioCustomPersonaMap;
+      scenarioCustomKbMap = data.custom_kb || scenarioCustomKbMap;
+      _flashScenarioStatus(data.requires_reconnect ? 'Saved · Reconnect session to apply ⚡' : 'Scenario switched ✅');
+      updateScenarioReconnectBanner();
+      if (typeof loadAgentConfig === 'function') loadAgentConfig(selectedAgentName, selectedModel);
+    }
+  } catch (e) {
+    console.warn('Failed to persist scenario:', e);
+  }
+}
+
+async function loadScenariosCatalog(syncSavedChoice = false) {
+  try {
+    const resp = await fetch('/api/scenarios');
+    if (!resp.ok) return;
+    const data = await resp.json();
+    scenarioCatalog = Array.isArray(data.scenarios) ? data.scenarios : [];
+    scenarioCustomPersonaMap = data.custom_persona || {};
+    scenarioCustomKbMap = data.custom_kb || {};
+
+    const saved = localStorage.getItem('er2_scenario_id');
+    const validIds = new Set(scenarioCatalog.map(s => s.id));
+    if (saved && validIds.has(saved)) {
+      selectedScenarioId = saved;
+      if (syncSavedChoice && data.active_scenario !== saved) {
+        fetch('/api/scenarios', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scenario_id: saved }),
+        }).catch(() => {});
+      }
+    } else if (data.active_scenario && validIds.has(data.active_scenario)) {
+      selectedScenarioId = data.active_scenario;
+      localStorage.setItem('er2_scenario_id', selectedScenarioId);
+    } else {
+      selectedScenarioId = 'default';
+    }
+    updateScenarioHeaderBadge();
+    renderScenarioPanel();
+    syncTwinScenario(selectedScenarioId);
+  } catch (e) {
+    console.warn('Failed to load scenarios catalog:', e);
+  }
+}
+
+{
+  const badgeBtn = document.getElementById('scenarioBadgeBtn');
+  if (badgeBtn) badgeBtn.onclick = openScenarioSettingsTab;
+
+  const filterEl = document.getElementById('scenario-kb-filter');
+  if (filterEl) filterEl.addEventListener('input', renderScenarioKbList);
+
+  const saveBtn = document.getElementById('save-scenario-btn');
+  if (saveBtn) {
+    saveBtn.onclick = async () => {
+      const cp = (document.getElementById('scenario-custom-persona') || {}).value || '';
+      const kb = (document.getElementById('scenario-custom-kb') || {}).value || '';
+      saveBtn.disabled = true;
+      try {
+        const resp = await fetch('/api/scenarios', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            scenario_id: selectedScenarioId,
+            target_scenario_id: selectedScenarioId,
+            custom_persona: cp,
+            custom_kb: kb,
+          }),
+        });
+        const data = await resp.json();
+        if (data.success) {
+          scenarioCustomPersonaMap = data.custom_persona || {};
+          scenarioCustomKbMap = data.custom_kb || {};
+          updateScenarioHeaderBadge();
+          renderScenarioPanel();
+          _flashScenarioStatus('Custom config saved ✅');
+          if (typeof loadAgentConfig === 'function') loadAgentConfig(selectedAgentName, selectedModel);
+        }
+      } catch (e) {
+        console.error('Save scenario customizations failed:', e);
+        _flashScenarioStatus('Save failed ❌');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+  }
+
+  const resetBtn = document.getElementById('reset-scenario-btn');
+  if (resetBtn) {
+    resetBtn.onclick = async () => {
+      const cpEl = document.getElementById('scenario-custom-persona');
+      const kbEl = document.getElementById('scenario-custom-kb');
+      if (cpEl) cpEl.value = '';
+      if (kbEl) kbEl.value = '';
+      try {
+        const resp = await fetch('/api/scenarios', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            scenario_id: selectedScenarioId,
+            target_scenario_id: selectedScenarioId,
+            custom_persona: '',
+            custom_kb: '',
+          }),
+        });
+        const data = await resp.json();
+        if (data.success) {
+          scenarioCustomPersonaMap = data.custom_persona || {};
+          scenarioCustomKbMap = data.custom_kb || {};
+          updateScenarioHeaderBadge();
+          renderScenarioPanel();
+          _flashScenarioStatus('Custom entries cleared ✅');
+          if (typeof loadAgentConfig === 'function') loadAgentConfig(selectedAgentName, selectedModel);
+        }
+      } catch (e) {
+        console.error('Reset scenario customizations failed:', e);
+      }
+    };
+  }
+
+  const reconnBtn = document.getElementById('scenario-reconnect-btn');
+  if (reconnBtn) {
+    reconnBtn.onclick = () => {
+      if (settingsModal) settingsModal.classList.add('hidden');
+      if (geminiClient.isConnected()) {
+        geminiClient.disconnect();
+        setTimeout(() => { if (connectBtn && !geminiClient.isConnected()) connectBtn.click(); }, 320);
+      } else if (connectBtn) {
+        connectBtn.click();
+      }
+    };
+  }
+
+  loadScenariosCatalog(true);
 }
 
 // --- Tools map: hover tips for each tool name ------------------------------
@@ -3895,5 +4976,11 @@ function renderRichToolCard(msg) {
   });
   document.addEventListener('mouseout', (e) => {
     if (e.target.closest && e.target.closest('.fc-tool')) tipEl.classList.add('hidden');
+  });
+  document.addEventListener('click', (e) => {
+    if (!(e.target.closest && e.target.closest('.fc-tool'))) tipEl.classList.add('hidden');
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') tipEl.classList.add('hidden');
   });
 }

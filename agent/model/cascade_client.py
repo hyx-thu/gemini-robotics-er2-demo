@@ -161,14 +161,17 @@ class CascadeStream:
     gen = {}
     thinking = (setup.get("generationConfig") or {}).get("thinkingConfig")
     if thinking:
-      if "thinkingBudget" in thinking:
-        gen["thinkingConfig"] = {
-            "thinkingBudget": thinking["thinkingBudget"],
-        }
-      else:
-        gen["thinkingConfig"] = {
-            "thinkingLevel": thinking.get("thinkingLevel", "LOW"),
-        }
+      import session_config  # pylint: disable=g-import-not-at-top
+      requested = (
+          "none"
+          if "thinkingBudget" in thinking and thinking["thinkingBudget"] == 0
+          else str(thinking.get("thinkingLevel", "low")).lower()
+      )
+      safe_cfg = session_config.build_rest_thinking_config(
+          agent.model, requested
+      )
+      if safe_cfg:
+        gen["thinkingConfig"] = safe_cfg
     agent.generation_config = gen
     threading.Thread(target=self._open_asr, daemon=True).start()
 

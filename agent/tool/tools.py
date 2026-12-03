@@ -409,17 +409,6 @@ def update_plan_tool() -> dict[str, Any]:
   )
 
 
-def human_tools() -> list[dict[str, Any]]:
-  """Human/local mode tools: run_instruction, stop, ack."""
-  return _wrap([
-      update_plan_tool(),
-      run_instruction_tool(),
-      stop_tool(),
-      ack_tool(),
-      send_message_tool(enable_send_message_to_user=True),
-  ])
-
-
 def all_tools() -> list[dict[str, Any]]:
   """All available tools (robot + UI + gesture + ack)."""
   return _wrap([
@@ -448,8 +437,12 @@ def navigate_tool() -> dict[str, Any]:
       description=(
           "Navigate the robot to a named waypoint using GraphNav. The robot"
           " will walk to the specified waypoint and report when it arrives."
-          " Call only after get_waypoints returns navigation_ready=true, use"
-          " an exact name from that result, and call stow before navigating."
+          " Call ONLY when the user explicitly asks or confirms they want the"
+          " robot to go there, guide/escort them, or fetch/deliver an item"
+          " (stay stationary when merely answering 'where is...?' or venue"
+          " Q&A). Call only after get_waypoints returns navigation_ready=true,"
+          " use an exact name from that result, and call stow before"
+          " navigating."
       ),
       parameters={
           "type": "OBJECT",
@@ -474,13 +467,15 @@ def drive_tool() -> dict[str, Any]:
   return _tool(
       name="drive",
       description=(
-          "Drive Spot without a waypoint for a short, bounded interval using"
-          " body-frame velocities. Positive v_x moves forward, positive v_y"
-          " moves left, and positive v_rot turns counterclockwise. The robot"
-          " powers on and stands automatically. The current camera-arm joint"
-          " pose is held relative to the body, so the gripper camera moves"
-          " with Spot. Use small commands near people, furniture, stairs, or"
-          " other obstacles."
+          "Drive the robot without a waypoint for a short, bounded interval"
+          " using body-frame velocities when the user explicitly requests"
+          " movement (do not call while answering conversational Q&A)."
+          " Positive v_x moves forward, positive"
+          " v_y moves left, and positive v_rot turns counterclockwise. The"
+          " robot powers on and stands automatically. The current camera-arm"
+          " joint pose is held relative to the body, so the gripper camera"
+          " moves with the robot. Use small commands near people, furniture,"
+          " stairs, or other obstacles."
       ),
       parameters={
           "type": "OBJECT",
@@ -526,12 +521,13 @@ def drive_tool() -> dict[str, Any]:
 
 
 def stop_spot_tool() -> dict[str, Any]:
-  """Tool to immediately stop Spot motion and freeze the arm."""
+  """Tool to immediately stop robot motion and freeze the arm."""
   return _tool(
       name="stop",
       description=(
           "Immediately cancel base motion and navigation and freeze the arm."
-          " Call this whenever motion is unsafe or the user asks Spot to stop."
+          " Call this whenever motion is unsafe or the user asks the robot to"
+          " stop."
       ),
       parameters={"type": "OBJECT", "properties": {}},
       behavior="BLOCKING",
@@ -543,7 +539,7 @@ def look_tool() -> dict[str, Any]:
   return _tool(
       name="look",
       description=(
-          "Aim Spot's gripper-mounted camera by rotating only the arm; the"
+          "Aim the robot's gripper-mounted camera by rotating only the arm; the"
           " robot body and feet remain stationary. Use small steps and"
           " inspect the fresh camera frame returned after each move."
       ),
@@ -576,7 +572,7 @@ def detect_tool() -> dict[str, Any]:
   return _tool(
       name="detect",
       description=(
-          "Use the Spot backend's Gemini Robotics detector to locate exactly"
+          "Use the robot backend's Gemini Robotics detector to locate exactly"
           " one language-specified object or placement location in the stable"
           " hand-camera image."
           " When the user asks to pick up an object, assume it is in the"
@@ -615,7 +611,7 @@ def pick_tool() -> dict[str, Any]:
           " and before any robot or camera motion. The target is consumed"
           " after one attempt. A completed call still requires visual success"
           " verification. The backend reduces the gripper hold torque after"
-          " the native Spot grasp succeeds."
+          " the native grasp succeeds."
       ),
       parameters={"type": "OBJECT", "properties": {}},
       behavior="BLOCKING",
@@ -682,6 +678,7 @@ def close_gripper_tool() -> dict[str, Any]:
 
 
 SPOT_GESTURES = ("high_wave", "shake_hand")
+TALK_MOTION_STYLES = ("explain", "affirm", "think", "emphasize", "empathy")
 
 
 def spot_gesture_tool() -> dict[str, Any]:
@@ -693,9 +690,10 @@ def spot_gesture_tool() -> dict[str, Any]:
           " paw; a humanoid uses its hand). Use it naturally"
           " while you talk, not as a task step:"
           " 'high_wave' = a big, high wave to say hello or goodbye - call it"
-          " when the user greets you (e.g. 'hello', '你好', 'こんにちは'), when"
-          " you introduce yourself or are asked who you are, and when the user"
-          " says goodbye;"
+          " ONLY on the opening greeting of the session (e.g. 'hello', '你好',"
+          " 'こんにちは'), when explicitly asked who you are or asked to wave,"
+          " or when the user says goodbye (never repeat 'high_wave' on"
+          " ordinary follow-up Q&A turns);"
           " 'shake_hand' = extend the gripper for a handshake - call it when"
           " the user offers or asks for a handshake ('let's shake hands',"
           " '握个手') or says 'nice to meet you'."
@@ -721,6 +719,45 @@ def spot_gesture_tool() -> dict[str, Any]:
   )
 
 
+def spot_talk_motion_tool() -> dict[str, Any]:
+  """Co-speech head and upper-limb body language during normal conversation."""
+  return _tool(
+      name="talk_motion",
+      description=(
+          "Expressive conversational body language while speaking: naturally"
+          " animates the robot's head (nods, attentive tilts, gaze shifts) and"
+          " upper limbs (rhythmic beat gestures) in sync with your spoken voice"
+          " to match the tone and meaning of what you say."
+          " Styles: 'explain' (calm explanatory beat gestures & gentle nods),"
+          " 'affirm' (warm agreement / confirmation nods),"
+          " 'think' (thoughtful head tilt & pondering hand poise),"
+          " 'emphasize' (energetic bimanual emphasis on key points),"
+          " 'empathy' (soft attentive head tilt & reassuring motion)."
+          " Call it during normal conversation, Q&A, explanations, or status"
+          " relays while you answer; it automatically yields whenever any"
+          " physical action (pick, place, drive, navigate, look, stand, sit,"
+          " make_gesture) runs. Never call it on [HEARTBEAT] ticks or instead"
+          " of physical task tools. No visual confirmation is needed."
+      ),
+      parameters={
+          "type": "OBJECT",
+          "properties": {
+              "style": {
+                  "type": "STRING",
+                  "enum": list(TALK_MOTION_STYLES),
+                  "description": (
+                      "Conversational motion style matching your spoken"
+                      " content: 'explain', 'affirm', 'think', 'emphasize',"
+                      " or 'empathy'."
+                  ),
+              },
+          },
+          "required": ["style"],
+      },
+      behavior="BLOCKING",
+  )
+
+
 def stand_tool() -> dict[str, Any]:
   """Stand up."""
   return _tool(
@@ -740,8 +777,8 @@ def sit_tool() -> dict[str, Any]:
       name="sit",
       description=(
           "Sit the robot down and power off its motors. Call this only when"
-          " the user's current instruction explicitly asks Spot to sit; never"
-          " sit automatically when a task ends or Spot becomes idle."
+          " the user's current instruction explicitly asks the robot to sit;"
+          " never sit automatically when a task ends or the robot becomes idle."
       ),
       parameters={"type": "OBJECT", "properties": {}},
       behavior="BLOCKING",
@@ -817,8 +854,8 @@ def wait_for_pick_up_tool() -> dict[str, Any]:
   return _tool(
       name="wait_for_pick_up",
       description=(
-          "Wait for a person to pick up the object currently held by Spot."
-          " Call from carry pose after reaching the recipient. The tool"
+          "Wait for a person to pick up the object currently held by the"
+          " robot. Call from carry pose after reaching the recipient. The tool"
           " monitors upward hand motion; when the hand rises by the threshold,"
           " it opens the gripper, waits briefly, closes the gripper, and stows"
           " the arm. A timeout leaves the object held."
@@ -1006,7 +1043,8 @@ def robot_task_tool() -> dict[str, Any]:
       name="robot_task",
       description=(
           "Hand a PHYSICAL robot task to the robotics planner (Gemini"
-          " Robotics-ER 2), which sees the camera, plans the steps and drives"
+          " Robotics-ER 2 or Gemini 4 Hydrogen), which sees the camera, plans"
+          " the steps and drives"
           " the arm (detect / pick / place ...) on its own. Use it for any"
           " request to move, fetch, pick up, put, sort, stack or hand over"
           " objects. Pass the user's request faithfully in their own words"
@@ -1290,6 +1328,7 @@ def spot_sim_tools() -> list[dict[str, Any]]:
       stand_tool(),
       sit_tool(),
       spot_gesture_tool(),
+      spot_talk_motion_tool(),
       stow_tool(),
       draw_points_tool(),
       clear_overlay_tool(),
@@ -1297,96 +1336,6 @@ def spot_sim_tools() -> list[dict[str, Any]]:
       send_message_tool(enable_send_message_to_user=True),
   ])
 
-
-
-def tinybot_make_gesture_tool() -> dict[str, Any]:
-  """Tool to make the tinybot perform a gesture."""
-  return _tool(
-      name="make_gesture",
-      description="Make the tinybot perform a gesture.",
-      parameters={
-          "type": "OBJECT",
-          "properties": {
-              "gesture": {
-                  "type": "STRING",
-                  "description": (
-                      "The name of the gesture to perform. Valid gestures"
-                      " are: 'nod', 'no', 'home', 'home_pose'."
-                  ),
-              },
-              "speed": {
-                  "type": "INTEGER",
-                  "description": "Speed of gesture (default: 150).",
-              },
-          },
-          "required": ["gesture"],
-      },
-      behavior="NON_BLOCKING",
-  )
-
-
-def move_absolute_tool() -> dict[str, Any]:
-  """Tool to move tinybot joints to absolute angles."""
-  return _tool(
-      name="move_absolute",
-      description="Move tinybot joints to absolute angles in degrees.",
-      parameters={
-          "type": "OBJECT",
-          "properties": {
-              "angles": {
-                  "type": "ARRAY",
-                  "items": {"type": "NUMBER"},
-                  "description": "Target joint angles in degrees.",
-              },
-              "speeds": {
-                  "type": "ARRAY",
-                  "items": {"type": "INTEGER"},
-                  "description": "Movement speeds for each joint.",
-              },
-              "blocking": {
-                  "type": "BOOLEAN",
-                  "description": (
-                      "Whether to block until movement is complete (default:"
-                      " true)."
-                  ),
-              },
-          },
-          "required": ["angles", "speeds"],
-      },
-      behavior="BLOCKING",
-  )
-
-
-def move_relative_tool() -> dict[str, Any]:
-  """Tool to move tinybot joints by relative angles."""
-  return _tool(
-      name="move_relative",
-      description="Move tinybot joints by relative angles in degrees.",
-      parameters={
-          "type": "OBJECT",
-          "properties": {
-              "relative_angles": {
-                  "type": "ARRAY",
-                  "items": {"type": "NUMBER"},
-                  "description": "Relative angles in degrees.",
-              },
-              "speeds": {
-                  "type": "ARRAY",
-                  "items": {"type": "INTEGER"},
-                  "description": "Movement speeds for each joint.",
-              },
-              "blocking": {
-                  "type": "BOOLEAN",
-                  "description": (
-                      "Whether to block until movement is complete (default:"
-                      " true)."
-                  ),
-              },
-          },
-          "required": ["relative_angles", "speeds"],
-      },
-      behavior="BLOCKING",
-  )
 
 
 def clear_overlay_tool() -> dict[str, Any]:
@@ -1399,18 +1348,5 @@ def clear_overlay_tool() -> dict[str, Any]:
   )
 
 
-def tinybot_tools() -> list[dict[str, Any]]:
-  """Tinybot motion + drawing tools."""
-  return _wrap([
-      update_plan_tool(),
-      turn_head_to_uv_tool(),
-      tinybot_make_gesture_tool(),
-      move_absolute_tool(),
-      move_relative_tool(),
-      draw_points_tool(),
-      clear_overlay_tool(),
-      stop_tool(),
-      ack_tool(),
-      send_message_tool(enable_send_message_to_user=True),
-  ])
+robot_sim_tools = spot_sim_tools
 

@@ -40,6 +40,45 @@ GROUNDING_TOOL_NAMES = frozenset({
 _DEFAULT_GROUNDING_MODEL = "gemini-3.5-flash-lite"
 _REQUEST_TIMEOUT_S = 15
 
+# Signals that a direct google_search call could not answer because the query
+# depends on the user's unnamed current city/location (e.g. "今天什么天气?").
+_MISSING_LOCATION_ANSWER_RE = re.compile(
+    r"(取决于您所在的(?:城市|地区|位置)|"
+    r"(?:请|麻烦)(?:您)?(?:告诉我|提供|告知|说明)(?:您)?(?:所在的)?(?:城市|地区|位置|地点)|"
+    r"您(?:在|位于)(?:哪个|哪座|什么)(?:城市|地区|地方)|"
+    r"不知道您的(?:具体)?(?:位置|城市|地区)|"
+    r"无法确定您(?:所在的)?(?:城市|地区|位置)|"
+    r"\b(?:which\s+(?:city|location|area|region)|"
+    r"(?:provide|specify|share|tell\s+me)\s+(?:your|a)\s+(?:city|location|area)|"
+    r"depends\s+on\s+(?:your\s+)?(?:city|location|where\s+you\s+are)|"
+    r"don't\s+know\s+your\s+(?:current\s+)?location|"
+    r"need\s+to\s+know\s+(?:your\s+)?(?:city|location))\b)",
+    re.IGNORECASE,
+)
+
+# Signals that a direct google_search returned no grounded web facts and
+# another specialized tool (device location, maps, or venue RAG) should handle it.
+_UNRESOLVED_SEARCH_ANSWER_RE = re.compile(
+    r"(无法(?:查询|获取|确定|提供|访问)|没有找到|未能找到|缺乏.*信息|无法得知|"
+    r"\b(?:cannot\s+(?:determine|find|access|retrieve)|"
+    r"couldn't\s+find|do\s+not\s+have\s+access\s+to|don't\s+have\s+access\s+to|"
+    r"unable\s+to\s+(?:determine|find|check|access))\b)",
+    re.IGNORECASE,
+)
+
+
+def classify_google_search_resolution(
+    answer: str, sources: list[Any] | None
+) -> tuple[bool, bool]:
+  """Return ``(resolved, needs_device_location)`` for a google_search result."""
+  text = (answer or "").strip()
+  has_sources = bool(sources)
+  if _MISSING_LOCATION_ANSWER_RE.search(text):
+    return (False, True)
+  if not has_sources and (not text or _UNRESOLVED_SEARCH_ANSWER_RE.search(text)):
+    return (False, False)
+  return (True, False)
+
 
 # ---------------------------------------------------------------------------
 # Declarations (Gemini FunctionDeclaration JSON)
@@ -67,10 +106,12 @@ def get_current_location_tool() -> dict[str, Any]:
       "Get the user's / robot's CURRENT geographic location (latitude,"
       " longitude, accuracy) from the device GPS / browser geolocation, plus a"
       " human-readable place description (city, district, nearby landmark)."
-      " Call this when the user asks where they are, what city / country this"
-      " is, the local time zone, or before any 'nearby' / 'around here' maps"
-      " query. Returns an error if the user has not granted location"
-      " permission in the browser.",
+      " Call this BEFORE google_search or google_maps_search whenever the user"
+      " asks where they are, what city / country this is, the local time zone,"
+      " local weather without naming a city (e.g. '今天什么天气?' / 'what is"
+      " the weather today?'), or any 'nearby' / 'around here' query. Returns"
+      " an error if the user has not granted location permission in the"
+      " browser.",
       {},
       [],
   )
@@ -80,18 +121,25 @@ def google_search_tool() -> dict[str, Any]:
   return _decl(
       "google_search",
       "Search the web with Google Search grounding and return a concise,"
-      " up-to-date, cited answer. Use it for anything that needs fresh or"
-      " factual world knowledge you cannot see in the camera: weather, news,"
-      " sports scores, prices, product specs, definitions, 'how to' facts,"
-      " dates, people, companies, etc. Ask the question in the user's own"
-      " language; the answer comes back in that language.",
+      " up-to-date, cited answer. Use it directly for self-contained factual"
+      " world knowledge where all needed entities/locations are already named"
+      " (e.g. '今天上海的天气怎么样', news, sports scores, prices, product"
+      " specs, definitions, 'how to' facts). For questions that depend on the"
+      " user's current device location without naming a city (e.g. '今天什么"
+      "天气?' / 'what is the weather today?'), resolve the city with"
+      " get_current_location first (via the tool-use thinking agent if needed)"
+      " rather than asking the user; if a direct search returns resolved=false"
+      " or asks for the user's city/location, speak a brief holding phrase and"
+      " escalate to the tool-use thinking agent so it can chain"
+      " get_current_location + google_search. Ask the question in the user's"
+      " own language; the answer comes back in that language.",
       {
           "query": {
               "type": "STRING",
               "description": (
                   "The full natural-language question to answer, e.g."
-                  " '今天上海的天气怎么样' or 'latest Boston Dynamics Spot"
-                  " price'."
+                  " '今天上海的天气怎么样' or 'latest humanoid robotics"
+                  " news'."
               ),
           },
       },
@@ -354,6 +402,32 @@ def run_grounding_tool(
           key, query + _language_hint(user_language), {"google_search": {}}
       )
       out["query"] = query
+      resolved, needs_loc = classify_google_search_resolution(
+          str(out.get("answer") or ""), out.get("sources") or []
+      )
+      out["resolved"] = resolved
+      if needs_loc:
+        out["needs_device_location"] = True
+        out["next_action"] = (
+            "Direct web search could not answer because the user's current"
+            " city/location is not yet known. Do NOT ask the user which city"
+            " they are in. First speak ONE short, natural holding sentence in"
+            " the user's language (e.g. '好的，我先帮您查一下当前位置和今天的"
+            "天气，请稍等一下' or 'Let me check your current location and look"
+            " up the weather, one moment'), then IMMEDIATELY delegate to your"
+            " tool-use thinking agent (or call get_current_location directly"
+            " if available) to resolve the device's city and re-run"
+            " google_search with that city."
+        )
+      elif not resolved:
+        out["next_action"] = (
+            "Direct web search could not find a grounded answer. Do NOT give"
+            " up if another tool can help (such as get_current_location,"
+            " google_maps_search, or search_knowledge_base for hospital/bank"
+            " venue details). Speak ONE short, natural holding sentence in the"
+            " user's language and IMMEDIATELY delegate to your tool-use"
+            " thinking agent so it can solve the request with the right tools."
+        )
       return out
 
     if func_name == "google_maps_search":

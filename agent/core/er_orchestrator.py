@@ -1,6 +1,6 @@
 """ER2 robot-task orchestrator for the composite "Live + ER2" mode.
 
-Gemini 3.8 Live talks to the user and keeps the light tools; when the user
+Gemini 4 Live talks to the user and keeps the light tools; when the user
 asks for a physical task it calls ``robot_task(instruction)``. This class then
 runs Gemini Robotics-ER 2 (non-streaming, generateContent) as the robot's
 planner/executor:
@@ -31,6 +31,7 @@ from typing import Any
 
 from core import event_bus
 from model import generate_agent
+import session_config
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,8 @@ class ErOrchestrator:
     self._si = system_instruction
     self._tools = tools
     self._thinking = thinking_level
+    self._tag = "Hydrogen" if "hydrogen" in model.lower() else "ER2"
+    self._agent_id = "hydrogen" if self._tag == "Hydrogen" else "er2"
     self._task: asyncio.Task | None = None
     self._instruction = ""
 
@@ -82,7 +85,7 @@ class ErOrchestrator:
       self._task.cancel()
     self._instruction = instruction
     self._task = asyncio.create_task(self._run(instruction))
-    logger.info("[ER2] task %s: %s", "replaced" if replaced else "started", instruction)
+    logger.info("[%s] task %s: %s", self._tag, "replaced" if replaced else "started", instruction)
     return {
         "status": "started",
         "replaced_previous_task": replaced,
@@ -123,10 +126,10 @@ class ErOrchestrator:
           }
       })
     except Exception:  # pylint: disable=broad-except
-      logger.exception("[ER2] relay to Live failed")
+      logger.exception("[%s] relay to Live failed", self._tag)
 
   async def _status(self, state: str, **extra: Any) -> None:
-    """UI badge / chat line: what the ER2 planner is doing right now."""
+    """UI badge / chat line: what the robotics planner is doing right now."""
     bus = getattr(self._session, "bus", None)
     if bus is None:
       return
@@ -134,11 +137,12 @@ class ErOrchestrator:
         type=event_bus.EventType.TOOL_RESULT,
         source=event_bus.EventSource.ASSISTANT,
         data={"type": "er2_status", "state": state, "model": self._model,
+              "planner_label": self._tag,
               "instruction": self._instruction, **extra},
     ))
 
   async def _publish_text(self, text: str) -> None:
-    # ER2 (non-streaming) sometimes returns fragments of its reasoning as
+    # Non-streaming models sometimes return fragments of their reasoning as
     # plain text parts ("ve", "0", "{thought ..."); show only real sentences.
     text = re.sub(r"^\W*(thought)?\W*", "", text.strip(), flags=re.IGNORECASE)
     if len(text) < 12:
@@ -149,7 +153,7 @@ class ErOrchestrator:
     await bus.publish(event_bus.Event(
         type=event_bus.EventType.GEMINI_THOUGHT,
         source=event_bus.EventSource.ASSISTANT,
-        data={"text": f"[ER2] {text}"},
+        data={"text": f"[{self._tag}] {text}"},
     ))
 
   # ---- main loop ----
@@ -157,10 +161,11 @@ class ErOrchestrator:
   async def _run(self, instruction: str) -> None:
     loop = asyncio.get_running_loop()
     gen_cfg = {}
-    if self._thinking == "none":
-      gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-    elif self._thinking:
-      gen_cfg["thinkingConfig"] = {"thinkingLevel": self._thinking.upper()}
+    safe_thinking = session_config.build_rest_thinking_config(
+        self._model, self._thinking
+    )
+    if safe_thinking:
+      gen_cfg["thinkingConfig"] = safe_thinking
     agent = generate_agent.GenerateContentAgent(
         model=self._model, api_key=self._api_key,
         system_instruction=self._si, tools=self._tools,
@@ -192,11 +197,11 @@ class ErOrchestrator:
             await self._status("executing", goal=plan.get("goal", ""),
                                steps=len(steps))
             await self._tell_live(
-                "[ROBOT] The robotics planner (ER2) made this plan - goal: "
+                f"[ROBOT] The robotics planner ({self._tag}) made this plan - goal: "
                 f"{plan.get('goal', '')!r}; steps: "
                 + "; ".join(f"{i + 1}. {t}" for i, t in enumerate(steps))
                 + f". Tell the user in ONE short sentence in {language} that"
-                " ER2 has planned it and is executing (no need to read every"
+                f" {self._tag} has planned it and is executing (no need to read every"
                 " step). Do not call robot tools."
             )
         elif saw_plan and status in ("done", "failed"):
@@ -207,15 +212,15 @@ class ErOrchestrator:
           if idle_without_plan >= _MAX_IDLE_TURNS_WITHOUT_PLAN:
             outcome = "no_plan"
             break
-        # Idle (or acted): wait one heartbeat, then show ER2 the new state.
+        # Idle (or acted): wait one heartbeat, then show the planner the new state.
         await asyncio.sleep(_HEARTBEAT_S)
         hb = self._session._get_heartbeat_text()  # pylint: disable=protected-access
         parts = [{"text": hb}] + self._frame_parts()
     except asyncio.CancelledError:
-      logger.info("[ER2] task cancelled: %s", instruction)
+      logger.info("[%s] task cancelled: %s", self._tag, instruction)
       raise
     except Exception:  # pylint: disable=broad-except
-      logger.exception("[ER2] task loop failed")
+      logger.exception("[%s] task loop failed", self._tag)
       outcome = "error"
     plan = getattr(self._handler(), "_plan", None) or {}
     steps = [str(x) for x in plan.get("steps") or []]
@@ -231,18 +236,18 @@ class ErOrchestrator:
         "last_note": plan.get("note", ""),
         "duration_s": round(time.monotonic() - started),
     }
-    logger.info("[ER2] task finished: %s", result)
+    logger.info("[%s] task finished: %s", self._tag, result)
     await self._status("finished", result=result)
     await self._tell_live(
         "[ROBOT_TASK_RESULT] " + json.dumps(result, ensure_ascii=False)
-        + f"\nThis is the result of your robot_task call, produced by ER2."
+        + f"\nThis is the result of your robot_task call, produced by {self._tag}."
         f" Tell the user the outcome in one or two short sentences in"
         f" {language} (if it failed, say where it stopped and offer to try"
         " again). Do not call robot tools unless the user asks again."
     )
 
   async def _turn(self, agent, loop) -> bool:
-    """One ER2 turn incl. tool rounds. True if any non-idle tool ran."""
+    """One planner turn incl. tool rounds. True if any non-idle tool ran."""
     acted = False
     handler = self._handler()
     for _ in range(_MAX_ROUNDS_PER_TURN):
@@ -257,9 +262,9 @@ class ErOrchestrator:
         return acted
       responses = []
       for i, fc in enumerate(calls):
-        fc.setdefault("id", f"er2_{int(time.time() * 1000)}_{i}")
+        fc.setdefault("id", f"{self._agent_id}_{int(time.time() * 1000)}_{i}")
         fc.setdefault("args", {})
-        fc["_agent"] = "er2"
+        fc["_agent"] = self._agent_id
         name = fc.get("name")
         if name not in _IDLE_TOOLS:
           acted = True

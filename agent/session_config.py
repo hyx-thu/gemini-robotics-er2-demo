@@ -19,7 +19,75 @@ class EndpointType(enum.Enum):
 # Supported thinking levels for the Gemini API.
 # "none" disables thinking (no thinkingConfig sent).
 THINKING_LEVELS = ("none", "minimal", "low", "medium", "high")
+ALL_THINKING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh")
 DEFAULT_THINKING_LEVEL = "low"
+
+# Canonical catalog of all 30 official Gemini Live & Gemini TTS prebuilt human
+# voices (14 Female + 16 Male), with official gender, pitch, and vocal style.
+DEFAULT_VOICE_NAME = "Puck"
+
+GEMINI_VOICES: tuple[dict[str, str], ...] = (
+    # Female voices (14)
+    {"name": "Aoede", "gender": "Female", "pitch": "Middle Pitch", "style": "Breezy, relaxed, conversational"},
+    {"name": "Zephyr", "gender": "Female", "pitch": "Higher Pitch", "style": "Bright, sunny, highly cheerful"},
+    {"name": "Sulafat", "gender": "Female", "pitch": "Middle Pitch", "style": "Warm, inviting, supportive"},
+    {"name": "Leda", "gender": "Female", "pitch": "Higher Pitch", "style": "Youthful, relaxed, upbeat"},
+    {"name": "Laomedeia", "gender": "Female", "pitch": "Higher Pitch", "style": "Upbeat, active, lively"},
+    {"name": "Autonoe", "gender": "Female", "pitch": "Middle Pitch", "style": "Bright, energetic"},
+    {"name": "Callirrhoe", "gender": "Female", "pitch": "Middle Pitch", "style": "Easy-going, friendly, casual"},
+    {"name": "Despina", "gender": "Female", "pitch": "Middle Pitch", "style": "Smooth, conversational"},
+    {"name": "Kore", "gender": "Female", "pitch": "Middle Pitch", "style": "Firm, steady, clear"},
+    {"name": "Erinome", "gender": "Female", "pitch": "Middle Pitch", "style": "Clear, conversational"},
+    {"name": "Vindemiatrix", "gender": "Female", "pitch": "Middle Pitch", "style": "Gentle, soft, calming"},
+    {"name": "Achernar", "gender": "Female", "pitch": "Higher Pitch", "style": "Soft, quiet, gentle"},
+    {"name": "Pulcherrima", "gender": "Female", "pitch": "Middle Pitch", "style": "Forward, direct, active"},
+    {"name": "Gacrux", "gender": "Female", "pitch": "Middle Pitch", "style": "Mature, seasoned, expert"},
+    # Male voices (16)
+    {"name": "Puck", "gender": "Male", "pitch": "Middle Pitch", "style": "Upbeat, energetic"},
+    {"name": "Fenrir", "gender": "Male", "pitch": "Lower-Middle Pitch", "style": "Excitable, upbeat"},
+    {"name": "Umbriel", "gender": "Male", "pitch": "Lower-Middle Pitch", "style": "Easy-going, warm, friendly"},
+    {"name": "Achird", "gender": "Male", "pitch": "Lower-Middle Pitch", "style": "Friendly, approachable, conversational"},
+    {"name": "Sadachbia", "gender": "Male", "pitch": "Lower Pitch", "style": "Lively, active"},
+    {"name": "Charon", "gender": "Male", "pitch": "Deep Pitch", "style": "Informative, deep, steady"},
+    {"name": "Algieba", "gender": "Male", "pitch": "Lower Pitch", "style": "Smooth, calm, helpful"},
+    {"name": "Orus", "gender": "Male", "pitch": "Lower-Middle Pitch", "style": "Firm, steady"},
+    {"name": "Sadaltager", "gender": "Male", "pitch": "Middle Pitch", "style": "Knowledgeable, educational"},
+    {"name": "Iapetus", "gender": "Male", "pitch": "High Register", "style": "Clear, crisp"},
+    {"name": "Alnilam", "gender": "Male", "pitch": "Lower-Middle Pitch", "style": "Firm, balanced, authoritative"},
+    {"name": "Rasalgethi", "gender": "Male", "pitch": "Middle Pitch", "style": "Informative, structured"},
+    {"name": "Schedar", "gender": "Male", "pitch": "Lower-Middle Pitch", "style": "Even, neutral, steady"},
+    {"name": "Zubenelgenubi", "gender": "Male", "pitch": "Lower-Middle Pitch", "style": "Casual, everyday conversational"},
+    {"name": "Algenib", "gender": "Male", "pitch": "Lower Pitch", "style": "Gravelly, textured, conversational"},
+    {"name": "Enceladus", "gender": "Male", "pitch": "Lower Pitch", "style": "Breathy, textured"},
+)
+
+_VOICE_LOOKUP: dict[str, str] = {v["name"].lower(): v["name"] for v in GEMINI_VOICES}
+
+
+def normalize_voice_name(
+    voice_name: str | None, default: str = DEFAULT_VOICE_NAME
+) -> str:
+  """Normalize any Gemini or Chirp3-HD voice string to a valid case-sensitive Gemini voiceName."""
+  raw = (voice_name or "").strip()
+  if not raw:
+    return default
+  candidate = raw.split("-")[-1] if "-" in raw else raw
+  matched = _VOICE_LOOKUP.get(candidate.lower())
+  if matched:
+    return matched
+  logger.warning("Unknown voice_name %r; falling back to %s", voice_name, default)
+  return default
+
+
+def uses_wire_affective_dialog_flag(model_name: str) -> bool:
+  """Return True only for 2.5 native-audio Live models that take enableAffectiveDialog on the wire.
+
+  On Gemini 3.8 / 4 Live (Beyond architecture), affective dialog is natively
+  built into the model weights and sending the legacy 2.5
+  `enableAffectiveDialog` JSON field closes the WebSocket with code 1007.
+  """
+  norm = (model_name or "").removeprefix("models/").lower()
+  return "2.5" in norm and "tts" not in norm
 
 
 
@@ -54,24 +122,30 @@ class ModelSpec:
   # the post-speech grace and uses a heartbeat text that spells out that
   # user requests take precedence over the timer.
   heartbeat_native: bool = True
+  # Allowed thinking levels for this model. Gemini 4 models (Hydrogen, Argon)
+  # reject MINIMAL and thinkingBudget=0 with HTTP 400; Hydrogen additionally
+  # supports "xhigh".
+  supported_thinking_levels: tuple[str, ...] = THINKING_LEVELS
   # Future attributes: temperature, max_output_tokens, etc.
 
 
 # Registry of known models and their default attributes.
 # Only public Gemini Live API models are included for Lite.
-# thinking_level: "none" = disabled, "minimal"/"low"/"medium"/"high" = API thinking levels.
+# thinking_level: "none" = disabled, "minimal"/"low"/"medium"/"high"/"xhigh" = API thinking levels.
 KNOWN_MODELS: dict[str, ModelSpec] = {
-    "gemini-3.8-live": ModelSpec(
-        name="gemini-3.8-live",
-        thinking_level="none",
-        supports_thinking=False,        # 1007: Thinking level is not supported
-        supports_blocking_tools=False,  # 1007: BLOCKING function calls not supported
-        heartbeat_native=False,
-    ),
-    "gemini-3.8-live-extended-thinking": ModelSpec(
-        name="gemini-3.8-live-extended-thinking",
+    # Gemini 4 Live (GA on Gemini Developer API / AI Studio): unified endpoint
+    # replacing both gemini-3.8-live and gemini-3.8-live-extended-thinking.
+    # - thinking_level "none" / "minimal": fast Talker-only mode (>3x lower TTFA,
+    #   supports BLOCKING + NON_BLOCKING tools and response scheduling).
+    # - thinking_level "low" / "medium" / "high": deeper thinking mode backed by
+    #   Talker (v4xs Rev26) + Gemini 4 Hydrogen Thinker (v5s A2A); requires
+    #   NON_BLOCKING tools and omits response scheduling (no XHIGH / budget).
+    "gemini-4-live": ModelSpec(
+        name="gemini-4-live",
         thinking_level="low",
-        supports_blocking_tools=False,  # 1007: BLOCKING function calls not supported
+        supports_thinking=True,
+        supports_blocking_tools=True,
+        supported_thinking_levels=("none", "minimal", "low", "medium", "high"),
         heartbeat_native=False,
     ),
     "gemini-robotics-er-2-streaming-preview": ModelSpec(
@@ -79,21 +153,53 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
         thinking_level="low",
         response_modalities=("TEXT",),  # 1007 on AUDIO; speech comes from our TTS
     ),
+    # Public Preview on Gemini Enterprise Agent Platform (Vertex AI global
+    # generateContent); runs via CascadeClient (Vertex ASR -> ER2 REST -> TTS)
+    # when selected directly, or via ErOrchestrator in gemini-4-live+er2.
+    "gemini-robotics-er-2-preview": ModelSpec(
+        name="gemini-robotics-er-2-preview",
+        thinking_level="low",
+        response_modalities=("TEXT",),
+        heartbeat_native=True,
+    ),
+    # Gemini 4 Hydrogen (GA on Gemini Enterprise Agent Platform / Vertex AI
+    # global generateContent): runs via CascadeClient (Vertex ASR -> Hydrogen
+    # REST -> server TTS) when selected directly, or via ErOrchestrator in
+    # gemini-4-live+hydrogen. Rejects MINIMAL and thinkingBudget=0 (HTTP 400).
+    "gemini-4-hydrogen": ModelSpec(
+        name="gemini-4-hydrogen",
+        thinking_level="low",
+        supported_thinking_levels=("low", "medium", "high", "xhigh"),
+        response_modalities=("TEXT",),
+        heartbeat_native=False,
+    ),
     # Cascade: Gemini ASR (gemini-3.5-transcribe-live) -> gemini-4-argon via
     # generateContent -> our TTS (model/cascade_client.py). Not a Live model.
     "gemini-4-argon": ModelSpec(
         name="gemini-4-argon",
-        thinking_level="low",          # MINIMAL is rejected (400)
+        thinking_level="low",          # MINIMAL and thinkingBudget=0 rejected (400)
+        supported_thinking_levels=("low", "medium", "high"),
         response_modalities=("TEXT",),
         heartbeat_native=False,
     ),
-    # Gemini 3.8 Live talks to the user; robot task orchestration is delegated
-    # to gemini-robotics-er-2-preview (non-streaming) via the robot_task tool.
-    "gemini-3.8-live+er2": ModelSpec(
-        name="gemini-3.8-live+er2",
+    # Gemini 4 Live (fast Talker-only mode) talks to the user; robot task
+    # orchestration is delegated to gemini-robotics-er-2-preview via robot_task.
+    "gemini-4-live+er2": ModelSpec(
+        name="gemini-4-live+er2",
         thinking_level="none",
         supports_thinking=False,
-        supports_blocking_tools=False,
+        supports_blocking_tools=True,
+        supported_thinking_levels=("none",),
+        heartbeat_native=False,
+    ),
+    # Gemini 4 Live (fast Talker-only mode) talks to the user; robot task
+    # orchestration is delegated to gemini-4-hydrogen via robot_task.
+    "gemini-4-live+hydrogen": ModelSpec(
+        name="gemini-4-live+hydrogen",
+        thinking_level="none",
+        supports_thinking=False,
+        supports_blocking_tools=True,
+        supported_thinking_levels=("none",),
         heartbeat_native=False,
     ),
     "robotics_er_live_text_only_2p0_no_safety_classifiers": ModelSpec(
@@ -113,16 +219,105 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
     ),
 }
 
+# Legacy model specs kept out of KNOWN_MODELS (not shown in /api/server_defaults)
+# so custom-model users typing an older 3.8 Live ID still avoid 1007 errors.
+_LEGACY_MODEL_SPECS: dict[str, ModelSpec] = {
+    "gemini-3.8-live": ModelSpec(
+        name="gemini-3.8-live",
+        thinking_level="none",
+        supports_thinking=False,        # 1007: Thinking level is not supported
+        supports_blocking_tools=False,  # 1007: BLOCKING function calls not supported
+        supported_thinking_levels=("none",),
+        heartbeat_native=False,
+    ),
+    "gemini-3.8-live-extended-thinking": ModelSpec(
+        name="gemini-3.8-live-extended-thinking",
+        thinking_level="low",
+        supports_blocking_tools=False,  # 1007: BLOCKING function calls not supported
+        heartbeat_native=False,
+    ),
+}
+
 # Fallback spec for unknown models.
 DEFAULT_MODEL_SPEC = ModelSpec(name="default", thinking_level=DEFAULT_THINKING_LEVEL)
+
+
+def model_spec_for(model_name: str) -> ModelSpec:
+  """Look up the ModelSpec for a (possibly ``models/``-prefixed) model name."""
+  norm = (model_name or "").removeprefix("models/")
+  return KNOWN_MODELS.get(
+      norm, _LEGACY_MODEL_SPECS.get(norm, DEFAULT_MODEL_SPEC)
+  )
+
+
+def clamp_thinking_level(model_name: str, requested: str | None) -> str:
+  """Return a valid thinking level for ``model_name`` (never triggers HTTP 400)."""
+  spec = model_spec_for(model_name)
+  if not spec.supports_thinking:
+    return "none"
+  candidate = (requested or spec.thinking_level or DEFAULT_THINKING_LEVEL).lower()
+  if candidate in spec.supported_thinking_levels:
+    return candidate
+  if candidate == "xhigh" and "high" in spec.supported_thinking_levels:
+    return "high"
+  return spec.thinking_level
+
+
+def uses_thinker_talker(
+    model_name: str, thinking_level: str | None = None
+) -> bool:
+  """Return True when the Live session runs in split Thinker-Talker mode.
+
+  Gemini 4 Live dynamically switches to its Rev26 Talker + Hydrogen v5s
+  Thinker backend when ``thinking_level`` is LOW, MEDIUM, or HIGH, whereas
+  ``none`` / ``minimal`` run Talker-only fast mode. Legacy
+  ``gemini-3.8-live-extended-thinking`` always uses Thinker-Talker.
+  """
+  norm = (model_name or "").removeprefix("models/").lower()
+  if "extended-thinking" in norm:
+    return True
+  if norm == "gemini-4-live":
+    resolved = clamp_thinking_level(norm, thinking_level)
+    return resolved in ("low", "medium", "high")
+  return False
+
+
+def supports_blocking_tools_for(
+    model_name: str, thinking_level: str | None = None
+) -> bool:
+  """Return whether ``model_name`` accepts BLOCKING tools & response scheduling."""
+  if uses_thinker_talker(model_name, thinking_level):
+    return False
+  return model_spec_for(model_name).supports_blocking_tools
+
+
+def build_rest_thinking_config(
+    model_name: str, thinking_level: str | None
+) -> dict[str, object] | None:
+  """Build a safe REST generateContent thinkingConfig dict for ``model_name``.
+
+  Gemini 4 models (gemini-4-hydrogen, gemini-4-argon) reject thinkingBudget and
+  THINKING_LEVEL_MINIMAL with HTTP 400; this helper clamps to a supported
+  thinkingLevel and only emits thinkingBudget=0 for ER models that accept it.
+  """
+  norm = (model_name or "").removeprefix("models/").lower()
+  spec = model_spec_for(norm)
+  if not spec.supports_thinking:
+    return None
+  level = clamp_thinking_level(norm, thinking_level)
+  if level == "none":
+    if "robotics" in norm:
+      return {"thinkingBudget": 0}
+    return None
+  return {"thinkingLevel": level.upper()}
 
 
 @dataclasses.dataclass
 class SessionConfig:
   """Configuration for a specific session/agent instance at runtime."""
 
-  # Agent name (e.g., "human", "apollo", "custom")
-  agent_name: str = "human"
+  # Agent name ("robot")
+  agent_name: str = "robot"
 
   # Custom system instruction (used if agent_name is "custom")
   custom_si: str = ""
@@ -151,3 +346,12 @@ class SessionConfig:
 
   # Endpoint type (gemini_live_api)
   endpoint_type: str = "gemini_live_api"
+
+  # Active business scenario & RAG knowledge base ("default", "cymbal_hospital", "cymbal_bank")
+  scenario: str = "default"
+
+  # Selected prebuilt human voice name (e.g. "Puck", "Aoede", "Zephyr").
+  voice_name: str | None = None
+
+  # Whether emotionally expressive / affective vocal delivery is enabled.
+  affective_dialog: bool | None = None

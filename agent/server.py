@@ -40,18 +40,19 @@ import fastapi
 from fastapi import responses as fastapi_responses
 from fastapi import staticfiles as fastapi_staticfiles
 from fastapi.middleware import cors as cors_middleware
+from fastapi.middleware import gzip as gzip_middleware
 import uvicorn
 
 import session_config
 import session_manager
 from agent import agent as agent_lib
-from embodiment import human as human_embodiment_lib
 from embodiment.spot import robot_client as spot_robot_client_lib
 from embodiment.spot import spot_embodiment as spot_embodiment_lib
 from embodiment.spot import spot_sim_embodiment as spot_sim_embodiment_lib
-from embodiment.tinybot import tinybot_embodiment as tinybot_embodiment_lib
 from model import live_api_client
 from model import tts_client as tts_client_lib
+from model import vertex_rest
+from tool import scenario_rag
 from tool import tools as tools_lib
 
 
@@ -74,6 +75,7 @@ class ServerConfig:
   tts_voice: str = "en-US-Chirp3-HD-Puck"
   tts_language_code: str = "en-US"
   tts_audio_gain: float = 1.0
+  affective_dialog: bool = True
   response_modality: str = "AUDIO"
   dump_video_dir: str = ""
   heartbeat_interval_seconds: float = 3.0
@@ -89,6 +91,11 @@ class ServerConfig:
   custom_heartbeat_text: dict[str, str] = dataclasses.field(
       default_factory=dict
   )
+  scenario_id: str = "default"
+  custom_scenario_persona: dict[str, str] = dataclasses.field(
+      default_factory=dict
+  )
+  custom_scenario_kb: dict[str, str] = dataclasses.field(default_factory=dict)
   port: int = 8000
 
 
@@ -110,26 +117,40 @@ def _resolve_ui_dir():
 # Cadence used for models that were not trained on the ack heartbeat protocol.
 _GENERIC_HEARTBEAT_INTERVAL_S = 6.0
 
-# Composite "Live + ER2" mode: extra DI for the Live front-end.
-_LIVE_FRONTEND_ADDENDUM = """### ROBOT TASKS ARE DELEGATED (LIVE + ER2 MODE) ###
+# Composite "Live + Robotics Planner" mode: extra DI for the Live front-end.
+_LIVE_FRONTEND_ADDENDUM_TMPL = """### ROBOT TASKS ARE DELEGATED (LIVE + {planner_upper} MODE) ###
 - You are the robot's voice and conversation partner. You do NOT drive the arm
   yourself: for any physical manipulation request (move / fetch / pick up / put /
   sort / stack / hand over objects, multi-step robot tasks) call
   `robot_task(instruction=...)` once, passing the user's request faithfully in
-  their own words. Gemini Robotics-ER 2 then plans and executes it with the
+  their own words. {planner_full} then plans and executes it with the
   camera and the arm.
 - After calling it, tell the user in one short sentence that the robot is on it.
   Do not invent steps, coordinates or results.
 - Messages that start with `[ROBOT]` are progress notes from the robot planner
-  (ER2), and `[ROBOT_TASK_RESULT] {...}` is the final result of your robot_task
+  ({planner_short}), and `[ROBOT_TASK_RESULT] {{...}}` is the final result of your robot_task
   call (status, goal, steps done, where it stopped) - neither comes from the
-  user. ER2 owns the plan and its tracking; you only communicate. Relay each to
+  user. {planner_short} owns the plan and its tracking; you only communicate. Relay each to
   the user in ONE or two short sentences in the user's language, then wait.
   Never call robot_task because of such a message.
 - If the user changes or cancels the task, call `robot_task` with the new request
   (it replaces the running one) or `stop`.
-- Keep using your other tools (look, navigate, stand, sit, gestures, search,
-  maps, location) directly as usual."""
+- Keep using your other tools (look, navigate, stand, sit, gestures,
+  talk_motion, search_knowledge_base, search, maps, location) directly as usual."""
+
+
+def _live_frontend_addendum(orchestrator_model: str) -> str:
+  if "hydrogen" in orchestrator_model.lower():
+    return _LIVE_FRONTEND_ADDENDUM_TMPL.format(
+        planner_upper="HYDROGEN",
+        planner_full="Gemini 4 Hydrogen",
+        planner_short="Hydrogen",
+    )
+  return _LIVE_FRONTEND_ADDENDUM_TMPL.format(
+      planner_upper="ER2",
+      planner_full="Gemini Robotics-ER 2",
+      planner_short="ER2",
+  )
 _GENERIC_POST_SPEECH_GRACE_S = 2.5
 
 # DI lines written for the text-only ER + TTS path that contradict native
@@ -165,12 +186,29 @@ _TEXT_ONLY_INLINE_REPLACEMENTS = (
 )
 
 
-def _strip_text_only_comms_rules(di: str) -> str:
+_ANTI_EMOTION_PERSONA_SENTENCE = (
+    "You are a practical Robot assistant. Communicate clearly and concisely"
+    " without role-play, catchphrases, or exaggerated enthusiasm."
+)
+_AFFECTIVE_PERSONA_REPLACEMENT = (
+    "You are a warm, expressive, and practical embodied Robot assistant. Speak"
+    " clearly and concisely with natural human warmth, lively intonation, and"
+    " genuine emotional responsiveness."
+)
+
+
+def _strip_text_only_comms_rules(
+    di: str, affective_dialog: bool = True
+) -> str:
   out = di
   for pat in _TEXT_ONLY_COMMS_PATTERNS:
     out = re.sub(pat, "", out, flags=re.MULTILINE)
   for old, new in _TEXT_ONLY_INLINE_REPLACEMENTS:
     out = out.replace(old, new)
+  if affective_dialog:
+    out = out.replace(
+        _ANTI_EMOTION_PERSONA_SENTENCE, _AFFECTIVE_PERSONA_REPLACEMENT
+    )
   return re.sub(r"\n{3,}", "\n\n", out)
 
 
@@ -179,10 +217,7 @@ def _strip_text_only_comms_rules(di: str) -> str:
 # ---------------------------------------------------------------------------
 def model_spec_for(model_name: str) -> session_config.ModelSpec:
   """Look up the ModelSpec for a (possibly "models/"-prefixed) model name."""
-  normalized = model_name.removeprefix("models/")
-  return session_config.KNOWN_MODELS.get(
-      normalized, session_config.DEFAULT_MODEL_SPEC
-  )
+  return session_config.model_spec_for(model_name)
 
 
 def resolve_response_modality(model_name: str, requested: str) -> str:
@@ -217,9 +252,14 @@ def resolve_thinking_level(
           model_name, session_override,
       )
     return "none"
-  if session_override is not None:
-    return session_override
-  return spec.thinking_level
+  requested = session_override if session_override is not None else spec.thinking_level
+  clamped = session_config.clamp_thinking_level(model_name, requested)
+  if requested and clamped != requested.lower():
+    logger.warning(
+        "Model %s does not support thinking level %r (allowed: %s); using %r",
+        model_name, requested, spec.supported_thinking_levels, clamped,
+    )
+  return clamped
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +340,7 @@ async def api_server_defaults(request: fastapi.Request):
           name: {
               "default": spec.thinking_level,
               "supported": spec.supports_thinking,
+              "levels": list(spec.supported_thinking_levels),
           }
           for name, spec in session_config.KNOWN_MODELS.items()
       },
@@ -316,16 +357,26 @@ async def api_server_defaults(request: fastapi.Request):
       "maps_embed_key": os.environ.get("MAPS_EMBED_KEY", ""),
       "default_modality": config.response_modality,
       "use_tts": config.use_tts,
+      "voices": list(session_config.GEMINI_VOICES),
+      "default_voice": session_config.normalize_voice_name(config.tts_voice),
+      "affective_dialog": config.affective_dialog,
       "spot_simulated": agent_lib.spot_simulated(),
       # Opt-in dataset recording (private bucket) is available on this server.
       "recording_available": bool(os.environ.get("RECORDING_BUCKET")),
-      # Agent pre-selected in the UI on page load (env DEFAULT_AGENT).
-      "default_agent": os.environ.get("DEFAULT_AGENT", "spot").strip() or "spot",
-      # Which video source the UI should use per agent.
+      # Agent pre-selected in the UI on page load (env DEFAULT_AGENT; legacy
+      # "spot" resolves to "robot").
+      "default_agent": (
+          "robot"
+          if agent_lib.normalize_agent_name(
+              os.environ.get("DEFAULT_AGENT", "robot")
+          )
+          == "robot"
+          else "robot"
+      ),
+      "default_scenario": config.scenario_id,
+      # Which video source the UI should use for the robot embodiment.
       "video_sources": {
-          "human": "computer",
-          "spot": "computer" if agent_lib.spot_simulated() else "spot",
-          "tinybot": "tinybot",
+          "robot": "computer" if agent_lib.spot_simulated() else "robot",
       },
   }
 
@@ -333,12 +384,12 @@ async def api_server_defaults(request: fastapi.Request):
 def _validate_agent_name(name: object) -> str:
   if not isinstance(name, str) or not name.strip():
     raise fastapi.HTTPException(status_code=400, detail="agent_name is required")
-  name = name.strip()
+  normalized = agent_lib.normalize_agent_name(name)
   try:
-    agent_lib.Agent.from_name(name)
+    agent_lib.Agent.from_name(normalized)
   except ValueError as exc:
     raise fastapi.HTTPException(status_code=400, detail=str(exc)) from exc
-  return name
+  return normalized
 
 
 def _set_optional_override(
@@ -396,11 +447,113 @@ async def update_instructions(request: fastapi.Request):
       )
     config.use_event_driven_heartbeat = value
 
+  if "voice_name" in body and body["voice_name"] is not None:
+    if not isinstance(body["voice_name"], str):
+      raise fastapi.HTTPException(
+          status_code=400, detail="voice_name must be a string"
+      )
+    norm_voice = session_config.normalize_voice_name(body["voice_name"])
+    config.tts_voice = f"en-US-Chirp3-HD-{norm_voice}"
+
+  if "affective_dialog" in body and body["affective_dialog"] is not None:
+    if not isinstance(body["affective_dialog"], bool):
+      raise fastapi.HTTPException(
+          status_code=400, detail="affective_dialog must be a boolean"
+      )
+    config.affective_dialog = body["affective_dialog"]
+
   return {
       "success": True,
       "agent_name": agent_name,
+      "voice_name": session_config.normalize_voice_name(config.tts_voice),
+      "affective_dialog": config.affective_dialog,
       "requires_reconnect": request.app.state.active_session is not None,
   }
+
+
+@router.post("/api/config/voice")
+async def update_voice_settings(request: fastapi.Request):
+  """Persist selected prebuilt voice and affective expressiveness setting."""
+  body = await request.json()
+  config = request.app.state.config
+  if "voice_name" in body and body["voice_name"] is not None:
+    if not isinstance(body["voice_name"], str):
+      raise fastapi.HTTPException(
+          status_code=400, detail="voice_name must be a string"
+      )
+    norm_voice = session_config.normalize_voice_name(body["voice_name"])
+    config.tts_voice = f"en-US-Chirp3-HD-{norm_voice}"
+  if "affective_dialog" in body and body["affective_dialog"] is not None:
+    if not isinstance(body["affective_dialog"], bool):
+      raise fastapi.HTTPException(
+          status_code=400, detail="affective_dialog must be a boolean"
+      )
+    config.affective_dialog = body["affective_dialog"]
+  return {
+      "success": True,
+      "voice_name": session_config.normalize_voice_name(config.tts_voice),
+      "affective_dialog": config.affective_dialog,
+      "requires_reconnect": request.app.state.active_session is not None,
+  }
+
+
+_voice_preview_cache: dict[str, bytes] = {}
+
+
+@router.get("/api/voice_preview")
+async def api_voice_preview(
+    request: fastapi.Request, voice: str = session_config.DEFAULT_VOICE_NAME
+):
+  """Synthesize and return a short 24 kHz WAV sample for any of the 30 voices."""
+  import io  # pylint: disable=g-import-not-at-top
+  import wave  # pylint: disable=g-import-not-at-top
+
+  norm_voice = session_config.normalize_voice_name(voice)
+  cached = _voice_preview_cache.get(norm_voice)
+  if cached is not None:
+    return fastapi.Response(
+        content=cached,
+        media_type="audio/wav",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+  config = request.app.state.config
+  sample_text = (
+      f"Hi there! I'm {norm_voice}, ready to help you with a warm smile today!"
+  )
+
+  def _synth() -> bytes:
+    tts = tts_client_lib.Tts3pClient(
+        voice_name=f"en-US-Chirp3-HD-{norm_voice}",
+        language_code="en-US",
+        api_key=config.tts_api_key or config.api_key,
+        provider="gemini",
+    )
+    pcm = tts.synthesize(sample_text)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+      wf.setnchannels(1)
+      wf.setsampwidth(2)
+      wf.setframerate(24000)
+      wf.writeframes(pcm)
+    return buf.getvalue()
+
+  try:
+    wav_bytes = await asyncio.get_running_loop().run_in_executor(None, _synth)
+  except Exception as exc:  # pylint: disable=broad-except
+    logger.warning("Voice preview synthesis failed for %s: %s", norm_voice, exc)
+    raise fastapi.HTTPException(
+        status_code=502, detail=f"Voice preview unavailable: {exc}"
+    ) from exc
+
+  if len(_voice_preview_cache) >= 32:
+    _voice_preview_cache.clear()
+  _voice_preview_cache[norm_voice] = wav_bytes
+  return fastapi.Response(
+      content=wav_bytes,
+      media_type="audio/wav",
+      headers={"Cache-Control": "public, max-age=3600"},
+  )
 
 
 @router.delete("/api/config/instructions")
@@ -416,10 +569,116 @@ async def reset_instructions(request: fastapi.Request, agent_name: str):
   config.heartbeat_interval_seconds = defaults["heartbeat_interval_seconds"]
   config.heartbeat_min_delay_seconds = defaults["heartbeat_min_delay_seconds"]
   config.use_event_driven_heartbeat = defaults["use_event_driven_heartbeat"]
+  config.tts_voice = defaults["tts_voice"]
+  config.affective_dialog = defaults["affective_dialog"]
   return {
       "success": True,
       "agent_name": agent_name,
+      "voice_name": session_config.normalize_voice_name(config.tts_voice),
+      "affective_dialog": config.affective_dialog,
       "requires_reconnect": request.app.state.active_session is not None,
+  }
+
+
+def _inject_rag_tool(
+    agent_tools: list[dict],
+    scenario_id: str,
+    custom_kb: str = "",
+) -> list[dict]:
+  """Return a copy of agent_tools with search_knowledge_base appended when RAG is active."""
+  if not scenario_rag.is_rag_active(scenario_id, custom_kb):
+    return agent_tools
+  rag_decl = scenario_rag.search_knowledge_base_tool(scenario_id)
+  out = []
+  injected = False
+  for group in agent_tools:
+    if "functionDeclarations" in group and not injected:
+      existing = [
+          d
+          for d in group["functionDeclarations"]
+          if d.get("name") != scenario_rag.SCENARIO_RAG_TOOL_NAME
+      ]
+      out.append({**group, "functionDeclarations": existing + [rag_decl]})
+      injected = True
+    else:
+      out.append(group)
+  if not injected:
+    out.append({"functionDeclarations": [rag_decl]})
+  return out
+
+
+@router.get("/api/scenarios")
+async def api_get_scenarios(request: fastapi.Request):
+  """Return available business scenarios, RAG document catalogs, and custom overrides."""
+  config = request.app.state.config
+  return {
+      "active_scenario": config.scenario_id,
+      "scenarios": scenario_rag.list_scenarios(),
+      "custom_persona": dict(config.custom_scenario_persona),
+      "custom_kb": dict(config.custom_scenario_kb),
+  }
+
+
+@router.post("/api/scenarios")
+async def api_update_scenarios(request: fastapi.Request):
+  """Update active scenario and optional per-scenario custom persona / RAG entries."""
+  body = await request.json()
+  config = request.app.state.config
+  raw_sid = body.get("scenario_id")
+  if raw_sid is not None:
+    if not isinstance(raw_sid, str) or not scenario_rag.is_valid_scenario(raw_sid):
+      raise fastapi.HTTPException(
+          status_code=400, detail=f"Unknown scenario_id: {raw_sid!r}"
+      )
+    config.scenario_id = scenario_rag.normalize_scenario_id(raw_sid)
+
+  target_sid = config.scenario_id
+  if "target_scenario_id" in body and isinstance(body["target_scenario_id"], str):
+    if scenario_rag.is_valid_scenario(body["target_scenario_id"]):
+      target_sid = scenario_rag.normalize_scenario_id(body["target_scenario_id"])
+
+  if "custom_persona" in body:
+    val = body["custom_persona"]
+    if val is None or (isinstance(val, str) and not val.strip()):
+      config.custom_scenario_persona.pop(target_sid, None)
+    elif isinstance(val, str):
+      config.custom_scenario_persona[target_sid] = val.strip()
+    else:
+      raise fastapi.HTTPException(
+          status_code=400, detail="custom_persona must be a string"
+      )
+
+  if "custom_kb" in body:
+    val = body["custom_kb"]
+    if val is None or (isinstance(val, str) and not val.strip()):
+      config.custom_scenario_kb.pop(target_sid, None)
+    elif isinstance(val, str):
+      config.custom_scenario_kb[target_sid] = val.strip()
+    else:
+      raise fastapi.HTTPException(
+          status_code=400, detail="custom_kb must be a string"
+      )
+
+  active_sess = request.app.state.active_session
+  if (
+      active_sess is not None
+      and getattr(active_sess, "scenario_id", None) == config.scenario_id
+  ):
+    active_sess.scenario_custom_kb = config.custom_scenario_kb.get(
+        config.scenario_id, ""
+    )
+
+  return {
+      "success": True,
+      "active_scenario": config.scenario_id,
+      "custom_persona": dict(config.custom_scenario_persona),
+      "custom_kb": dict(config.custom_scenario_kb),
+      "custom_doc_count": len(
+          scenario_rag.parse_custom_kb(
+              config.custom_scenario_kb.get(target_sid, ""), target_sid
+          )
+      ),
+      "requires_reconnect": active_sess is not None,
   }
 
 
@@ -429,27 +688,31 @@ async def api_agent_config(
     name: str,
     endpoint_type: str = "gemini_live_api",
     model: str | None = None,
+    scenario: str | None = None,
 ):
   """Return the resolved agent configuration."""
   config = request.app.state.config
-  try:
-    agent = agent_lib.Agent.from_name(name)
-    agent_si = config.custom_si.get(name, "")
-    agent_di = config.custom_di.get(name, "")
-    agent_hb = (
-        config.custom_heartbeat_text.get(name, "")
-        or session_manager.get_default_heartbeat_text()
-    )
-    if agent_si:
-      agent.system_instruction = agent_si
-    if agent_di:
-      agent.developer_instruction = agent_di
-  except ValueError:
-    raise fastapi.HTTPException(
-        status_code=400, detail=f"Unknown agent name: {name}"
-    )
+  name = _validate_agent_name(name)
+  agent = agent_lib.Agent.from_name(name)
+  agent_si = config.custom_si.get(name, "")
+  agent_di = config.custom_di.get(name, "")
+  agent_hb = (
+      config.custom_heartbeat_text.get(name, "")
+      or session_manager.get_default_heartbeat_text()
+  )
+  if agent_si:
+    agent.system_instruction = agent_si
+  if agent_di:
+    agent.developer_instruction = agent_di
 
-  resolved_tools = agent.tools
+  active_scenario = scenario_rag.normalize_scenario_id(
+      scenario if scenario is not None else config.scenario_id
+  )
+  resolved_tools = _inject_rag_tool(
+      agent.tools,
+      active_scenario,
+      config.custom_scenario_kb.get(active_scenario, ""),
+  )
 
 
   decls = []
@@ -459,12 +722,37 @@ async def api_agent_config(
     else:
       decls.append(t)
 
-  # Which backend serves the selected model (Vertex AI via OAuth, or the
-  # Gemini Developer API via API key) — shown in Settings → Agent Config.
-  if live_api_client.uses_vertex(config.model):
+  # Which backend serves the selected model (Gemini Platform / Vertex AI via
+  # OAuth, or the Gemini Developer API via API key) — shown in Settings → Agent
+  # Config.
+  target_model = model or config.model
+  orch_model = live_api_client.orchestrator_model(target_model)
+  if live_api_client.uses_vertex(target_model):
+    loc = live_api_client.vertex_live_location(target_model)
+    host = (
+        "aiplatform.googleapis.com"
+        if loc == "global"
+        else f"{loc}-aiplatform.googleapis.com"
+    )
+    if orch_model and vertex_rest.uses_vertex(orch_model):
+      service_address = (
+          f"{host} + aiplatform.googleapis.com/{orch_model}"
+          " (Gemini Platform / Vertex AI · OAuth)"
+      )
+    else:
+      service_address = f"{host} (Gemini Platform / Vertex AI · OAuth)"
+  elif vertex_rest.uses_vertex(target_model):
+    loc = os.environ.get("VERTEX_GENAI_LOCATION", "global")
+    host = (
+        "aiplatform.googleapis.com"
+        if loc == "global"
+        else f"{loc}-aiplatform.googleapis.com"
+    )
+    service_address = f"{host} (Gemini Platform / Vertex AI · OAuth)"
+  elif orch_model and vertex_rest.uses_vertex(orch_model):
     service_address = (
-        f"{os.environ.get('VERTEX_LOCATION', 'us-central1')}-aiplatform.googleapis.com"
-        " (Vertex AI · OAuth)"
+        f"generativelanguage.googleapis.com (Developer API · key) + "
+        f"aiplatform.googleapis.com/{orch_model} (Gemini Platform / Vertex AI · OAuth)"
     )
   else:
     service_address = "generativelanguage.googleapis.com (Developer API · key)"
@@ -480,7 +768,10 @@ async def api_agent_config(
       "model": config.model,
       "response_modality": config.response_modality,
       "use_tts": config.use_tts,
-      "tts_voice": config.tts_voice,
+      "tts_voice": session_config.normalize_voice_name(config.tts_voice),
+      "voice_name": session_config.normalize_voice_name(config.tts_voice),
+      "affective_dialog": config.affective_dialog,
+      "voices": list(session_config.GEMINI_VOICES),
       "tts_language_code": config.tts_language_code,
       "endpoint_type": endpoint_type,
       "service_address": service_address,
@@ -489,6 +780,7 @@ async def api_agent_config(
       "heartbeat_min_delay_seconds": config.heartbeat_min_delay_seconds,
       "use_event_driven_heartbeat": config.use_event_driven_heartbeat,
       "thinking_level": resolve_thinking_level(model or config.model),
+      "active_scenario": active_scenario,
   }
 
 
@@ -498,7 +790,7 @@ async def api_agent_config(
 @router.websocket("/ws")
 async def websocket_endpoint(
     websocket: fastapi.WebSocket,
-    agent_name: str = "human",
+    agent_name: str = "robot",
     custom_si: str = "",
     enabled_tools: str = "",
     response_modality: str | None = None,
@@ -506,6 +798,9 @@ async def websocket_endpoint(
     use_tts: bool | None = None,
     thinking_level: str | None = None,
     endpoint_type: str = "gemini_live_api",
+    scenario: str | None = None,
+    voice_name: str | None = None,
+    affective_dialog: bool | None = None,
 ):
   """WebSocket: Proactive Agent session with Gemini Live API."""
   app = websocket.app
@@ -513,6 +808,14 @@ async def websocket_endpoint(
 
   await websocket.accept()
   logger.info("WebSocket connected")
+
+  normalized_agent = agent_lib.normalize_agent_name(agent_name)
+  if normalized_agent != "robot":
+    await websocket.close(
+        code=1008, reason=f"Unknown agent name: {agent_name}"
+    )
+    return
+  agent_name = normalized_agent
 
   async def ui_callback(event):
     await websocket.send_json(event)
@@ -524,24 +827,26 @@ async def websocket_endpoint(
       )
       return
 
-    if agent_name == "spot" and agent_lib.spot_simulated():
+    active_scenario = scenario_rag.normalize_scenario_id(
+        scenario if scenario is not None else config.scenario_id
+    )
+    active_custom_persona = config.custom_scenario_persona.get(
+        active_scenario, ""
+    )
+    active_custom_kb = config.custom_scenario_kb.get(active_scenario, "")
+
+    if agent_lib.spot_simulated():
       # Webcam-in-the-loop: browser camera/mic, simulated actuation.
-      current_embodiment = spot_sim_embodiment_lib.SimulatedSpotEmbodiment()
+      current_embodiment = spot_sim_embodiment_lib.SimulatedSpotEmbodiment(
+          waypoints=scenario_rag.get_scenario_waypoints(active_scenario)
+      )
       app.state.active_poller_ref = None
-    elif agent_name == "spot":
+    else:
       current_embodiment = spot_embodiment_lib.SpotEmbodiment(
           robot_url=config.robot_url
       )
       await current_embodiment.initialize()
       app.state.active_poller_ref = current_embodiment.poller
-    elif agent_name == "tinybot":
-      current_embodiment = tinybot_embodiment_lib.TinybotEmbodiment(
-          robot_url=config.robot_url
-      )
-      app.state.active_poller_ref = current_embodiment.poller
-    else:
-      # Default to human (local webcam/mic) embodiment
-      current_embodiment = human_embodiment_lib.HumanEmbodiment()
 
     # Build SessionConfig from query params
     session_cfg = session_config.SessionConfig(
@@ -553,8 +858,20 @@ async def websocket_endpoint(
         use_tts=use_tts,
         thinking_level=thinking_level,
         endpoint_type=endpoint_type,
+        scenario=active_scenario,
+        voice_name=voice_name,
+        affective_dialog=affective_dialog,
     )
     logger.info("[SERVER] Resolved session config: %s", session_cfg)
+
+    resolved_voice_name = session_config.normalize_voice_name(
+        session_cfg.voice_name or config.tts_voice
+    )
+    resolved_affective_dialog = (
+        session_cfg.affective_dialog
+        if session_cfg.affective_dialog is not None
+        else config.affective_dialog
+    )
 
     # Resolve agent
     custom_si_override = session_cfg.custom_si or config.custom_si.get(
@@ -581,20 +898,39 @@ async def websocket_endpoint(
     if custom_di_override:
       agent.developer_instruction = custom_di_override
 
-    # Native-speech models (3.8-live family) talk directly; the DI's
+    # Native-speech models (Gemini 4 Live family) talk directly; the DI's
     # "always use send_message / never reply with audio" rules were written
     # for text-only ER + our TTS, so override just the comms channel rules.
     modality = resolve_response_modality(
         resolved_model, session_cfg.response_modality or config.response_modality
     )
     # The text-only DI (send_message + TTS) is what the non-streaming ER
-    # orchestrator needs in the composite mode; keep it before the AUDIO edit.
+    # orchestrator needs in the composite mode; keep it before the AUDIO edit
+    # and before scenario persona injection (which belongs on the front-end).
     er_developer_instruction = agent.developer_instruction
     orchestrator_model = live_api_client.orchestrator_model(resolved_model)
+    persona_block = scenario_rag.build_scenario_persona_block(
+        active_scenario,
+        custom_persona=active_custom_persona,
+        custom_kb=active_custom_kb,
+    )
+    if persona_block:
+      agent.developer_instruction = (
+          agent.developer_instruction.rstrip() + "\n\n" + persona_block
+      )
     if modality == "AUDIO":
-      agent.developer_instruction = _strip_text_only_comms_rules(
-          agent.developer_instruction
-      ).rstrip() + "\n\n" + agent_lib.native_audio_addendum()
+      stripped_di = _strip_text_only_comms_rules(
+          agent.developer_instruction,
+          affective_dialog=resolved_affective_dialog,
+      ).rstrip()
+      audio_parts = [stripped_di, agent_lib.native_audio_addendum()]
+      if session_config.uses_thinker_talker(
+          resolved_model, resolved_thinking_level
+      ):
+        audio_parts.append(agent_lib.extended_thinking_audio_addendum())
+      if resolved_affective_dialog:
+        audio_parts.append(agent_lib.affective_audio_addendum())
+      agent.developer_instruction = "\n\n".join(p for p in audio_parts if p)
 
     # Heartbeat policy: models not trained on the ack protocol get a slower
     # cadence, a longer post-speech grace and an explicit heartbeat text.
@@ -612,11 +948,10 @@ async def websocket_endpoint(
           resolved_model, hb_interval, hb_min_delay,
       )
 
-    # Determine tools (agent tools, optionally filtered)
-    agent_tools = (
-        current_embodiment.get_tools()
-        if agent_name in ("spot", "tinybot")
-        else agent.tools
+    # Determine tools (embodiment tools, optionally filtered)
+    agent_tools = current_embodiment.get_tools()
+    agent_tools = _inject_rag_tool(
+        agent_tools, active_scenario, active_custom_kb
     )
     if session_cfg.enabled_tools:
       enabled = set(session_cfg.enabled_tools)
@@ -638,11 +973,16 @@ async def websocket_endpoint(
 
     er_orchestrator_config = None
     heartbeat_enabled = config.heartbeat_enabled
-    if orchestrator_model and agent_name in ("spot", "tinybot"):
+    if orchestrator_model:
       live_tools, er_tools = tools_lib.split_for_orchestration(agent_tools)
       agent_tools = live_tools
       agent.developer_instruction = (
-          agent.developer_instruction.rstrip() + "\n\n" + _LIVE_FRONTEND_ADDENDUM
+          agent.developer_instruction.rstrip()
+          + "\n\n"
+          + _live_frontend_addendum(orchestrator_model)
+      )
+      orch_thinking_override = (
+          session_cfg.thinking_level if spec.supports_thinking else None
       )
       er_orchestrator_config = {
           "model": orchestrator_model,
@@ -650,7 +990,9 @@ async def websocket_endpoint(
           "system_instruction": (
               agent.system_instruction + "\n\n" + er_developer_instruction
           ),
-          "thinking_level": session_cfg.thinking_level or "low",
+          "thinking_level": resolve_thinking_level(
+              orchestrator_model, orch_thinking_override
+          ),
       }
       # The Live front-end does not run the robot observe->act loop; the ER
       # orchestrator sends its own heartbeats while a task is active.
@@ -672,11 +1014,14 @@ async def websocket_endpoint(
     )
 
     logger.info(
-        "Session: agent=%s, model=%s, modality=%s, tts=%s, thinking_level=%s",
+        "Session: agent=%s, model=%s, modality=%s, tts=%s, voice=%s,"
+        " affective=%s, thinking_level=%s",
         session_cfg.agent_name,
         resolved_model,
         modality,
         resolved_use_tts,
+        resolved_voice_name,
+        resolved_affective_dialog,
         resolved_thinking_level,
     )
 
@@ -700,12 +1045,23 @@ async def websocket_endpoint(
         enable_send_message_to_user=config.enable_send_message_to_user,
         endpoint_type=session_cfg.endpoint_type,
         thinking_level=resolved_thinking_level,
-        supports_blocking_tools=spec.supports_blocking_tools,
+        supports_blocking_tools=session_config.supports_blocking_tools_for(
+            resolved_model, resolved_thinking_level
+        ),
         heartbeat_only_when_task_active=not spec.heartbeat_native,
         er_orchestrator_config=er_orchestrator_config,
+        voice_name=resolved_voice_name,
+        affective_dialog=resolved_affective_dialog,
     )
     app.state.session_agent_name = session_cfg.agent_name
-    app.state.active_session.recording_meta = {"agent": session_cfg.agent_name}
+    app.state.active_session.scenario_id = active_scenario
+    app.state.active_session.scenario_custom_kb = active_custom_kb
+    app.state.active_session.recording_meta = {
+        "agent": session_cfg.agent_name,
+        "scenario": active_scenario,
+        "voice_name": resolved_voice_name,
+        "affective_dialog": resolved_affective_dialog,
+    }
 
   try:
 
@@ -719,13 +1075,14 @@ async def websocket_endpoint(
     tts_client = None
     text_output_cb = None
     if resolved_use_tts:
+      resolved_tts_voice = f"en-US-Chirp3-HD-{resolved_voice_name}"
       tts_client = tts_client_lib.Tts3pClient(
-          voice_name=config.tts_voice,
+          voice_name=resolved_tts_voice,
           language_code=config.tts_language_code,
           api_key=config.tts_api_key or config.api_key,
           audio_gain=config.tts_audio_gain,
       )
-      logger.info("TTS client initialized with voice: %s", config.tts_voice)
+      logger.info("TTS client initialized with voice: %s", resolved_tts_voice)
 
       async def text_output(text):
         filtered_text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
@@ -965,6 +1322,8 @@ def create_app(config: ServerConfig) -> fastapi.FastAPI:
       "heartbeat_interval_seconds": config.heartbeat_interval_seconds,
       "heartbeat_min_delay_seconds": config.heartbeat_min_delay_seconds,
       "use_event_driven_heartbeat": config.use_event_driven_heartbeat,
+      "tts_voice": config.tts_voice,
+      "affective_dialog": config.affective_dialog,
   }
 
   application.add_middleware(
@@ -973,6 +1332,10 @@ def create_app(config: ServerConfig) -> fastapi.FastAPI:
       allow_credentials=True,
       allow_methods=["*"],
       allow_headers=["*"],
+  )
+  application.add_middleware(
+      gzip_middleware.GZipMiddleware,
+      minimum_size=1000,
   )
 
   if ui_dir:

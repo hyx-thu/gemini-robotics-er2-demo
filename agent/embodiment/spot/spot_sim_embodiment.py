@@ -75,7 +75,9 @@ _VERIFY = (
 
 _HEARTBEAT_TEXT = (
     "[HEARTBEAT] If no task is active, call 'ack' exactly once and end your"
-    " turn; you will receive another heartbeat shortly. If a task is active:"
+    " turn (NEVER start a new navigate, drive, or update_plan task on a"
+    " heartbeat); you will receive another heartbeat shortly. If a task is"
+    " active:"
     " look at the latest camera frame and perform this 3-way check on the"
     " current step's target (see [TARGET] below): (1) HAND/ARM IN PICK PROCESS"
     " OR ACTION COMPLETED: any hand seen doing it - robot gripper or human"
@@ -121,16 +123,17 @@ class SimulatedSpotEmbodiment(base.Embodiment):
   # Spot-specific idle/active heartbeat prompt (replaces the generic one).
   heartbeat_text = _HEARTBEAT_TEXT
 
-  def __init__(self) -> None:
+  def __init__(self, waypoints: list[str] | None = None) -> None:
     self.audio_queue: asyncio.Queue = asyncio.Queue(maxsize=50)
     self.video_queue: asyncio.Queue = asyncio.Queue(maxsize=5)
     self.text_queue: asyncio.Queue = asyncio.Queue(maxsize=10)
+    self._waypoints: list[str] = list(waypoints) if waypoints else list(_WAYPOINTS)
     self._state: dict[str, Any] = {
         "standing": True,
         "arm": "stowed",
         "gripper_open_fraction": 1.0,
         "holding": None,
-        "waypoint": _WAYPOINTS[0],
+        "waypoint": self._waypoints[0],
         "last_detect": None,
         # Targets of the in-flight pick/place, kept until confirmed so a
         # watchdog retry can re-use them.
@@ -493,7 +496,7 @@ class SimulatedSpotEmbodiment(base.Embodiment):
 
     if action_name == "get_waypoints":
       return {
-          "waypoints": [{"id": f"wp_{i}", "name": n} for i, n in enumerate(_WAYPOINTS)],
+          "waypoints": [{"id": f"wp_{i}", "name": n} for i, n in enumerate(self._waypoints)],
           "navigation_ready": True,
           "localized": True,
           "current_waypoint": s["waypoint"],
@@ -501,7 +504,7 @@ class SimulatedSpotEmbodiment(base.Embodiment):
 
     if action_name == "navigate":
       dest = kwargs.get("waypoint") or kwargs.get("name") or ""
-      if dest not in _WAYPOINTS:
+      if dest not in self._waypoints:
         return {"error": f"Unknown waypoint '{dest}'. Call get_waypoints first."}
       prev = s["waypoint"]
       s["waypoint"] = dest
@@ -538,6 +541,25 @@ class SimulatedSpotEmbodiment(base.Embodiment):
           "status": "completed",
           "gesture": gesture,
           "note": "Social gesture performed; no visual confirmation needed. Keep the conversation going.",
+      }
+
+    if action_name == "talk_motion":
+      style = str(kwargs.get("style", "explain")).strip().lower() or "explain"
+      if style not in tools_lib.TALK_MOTION_STYLES:
+        return {
+            "error": (
+                f"Unknown style '{style}'. Use one of"
+                f" {list(tools_lib.TALK_MOTION_STYLES)}."
+            )
+        }
+      return {
+          "status": "active",
+          "style": style,
+          "note": (
+              "Conversational head and upper-limb motion active while speaking"
+              " (automatically yields to any physical action); no visual"
+              " confirmation needed. Speak your reply naturally now."
+          ),
       }
 
     if action_name == "stow":
