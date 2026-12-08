@@ -294,14 +294,14 @@ class VertexLiveApiClient:
 
 # Models served from Gemini Enterprise Agent Platform / Vertex AI (OAuth).
 # Everything else stays on the Gemini Developer API (API key).
-# gemini-4-live is currently served on the Gemini Developer API (AI Studio)
-# and not yet published as a Vertex publisher model.
-# If a Vertex Live model rejects setup (e.g. project not yet allowlisted for a
-# preview Live model), disable_vertex_live() switches it to AI Studio for the
-# remainder of the process.
+# gemini-4-live and gemini-robotics-er-2-streaming-preview connect directly to
+# the Gemini Developer API (AI Studio) to avoid a wasted cold-start 1008
+# rejection on Vertex Live (non-streaming gemini-robotics-er-2-preview and
+# gemini-4-hydrogen still route to Vertex AI global via vertex_rest.py).
+# If a Vertex Live model rejects setup, disable_vertex_live() switches it to
+# AI Studio for the remainder of the process.
 VERTEX_LIVE_MODELS = frozenset({
     "gemini-3.8-live",
-    "gemini-robotics-er-2-streaming-preview",
 })
 
 # Per-model Vertex Live location (gemini-robotics-er-2-streaming-preview is

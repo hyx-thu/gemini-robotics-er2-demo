@@ -1062,6 +1062,10 @@ class SessionManager:
   # the Live API backend wedges before closing with 1011. After this long we
   # replace the socket ourselves instead of leaving the user unheard.
   _SPEECH_STALL_S = 12.0
+  # Fallback flush when server VAD is stuck in SPEECH and no PCM audio chunks
+  # have arrived from the browser for this long (e.g. abrupt mic mute/unplug
+  # or a cached client that did not send mic_stopped).
+  _AUDIO_GAP_FLUSH_S = 1.5
   # A heartbeat turn normally completes within ~1 s. If the server has sent
   # nothing at all for this long after a heartbeat, the socket is dead.
   _SERVER_SILENCE_S = 30.0
@@ -1101,6 +1105,9 @@ class SessionManager:
       dm.interaction_in_progress.clear()
       dm.interaction_in_progress_since = 0.0
       dm.last_user_speech_end = None
+    obs = getattr(self, "observation", None)
+    if obs is not None and hasattr(obs, "reset_audio_stream_state"):
+      obs.reset_audio_stream_state()
     self._heartbeat_in_flight = False
     self._interrupted = False
 
@@ -1289,19 +1296,34 @@ class SessionManager:
         now = time.monotonic()
         since_msg = now - (self._last_server_msg_at or now)
         dm = self.decision_making
-        if (
-            dm is not None
-            and dm.user_speaking.is_set()
-            and dm.last_user_speech_start is not None
-            and now - dm.last_user_speech_start > self._SPEECH_STALL_S
-            and since_msg > self._SPEECH_STALL_S
-        ):
-          await self._force_reconnect(
-              f"speech started {now - dm.last_user_speech_start:.0f}s ago but"
-              f" the server has been silent for {since_msg:.0f}s"
-          )
-          await asyncio.sleep(self._SPEECH_STALL_S)
-          continue
+        obs = getattr(self, "observation", None)
+        if dm is not None and dm.user_speaking.is_set():
+          if (
+              obs is not None
+              and hasattr(obs, "has_open_audio_stream")
+              and obs.has_open_audio_stream()
+              and getattr(obs, "last_audio_time", 0.0) > 0.0
+              and now - obs.last_audio_time > self._AUDIO_GAP_FLUSH_S
+          ):
+            await obs.end_audio_stream("audio_gap_fallback")
+          if dm.last_user_speech_start is not None:
+            last_loud = (
+                getattr(obs, "last_loud_audio_time", 0.0) or 0.0
+                if obs is not None
+                else 0.0
+            )
+            speech_ref = max(dm.last_user_speech_start, last_loud)
+            if (
+                now - speech_ref > self._SPEECH_STALL_S
+                and since_msg > self._SPEECH_STALL_S
+            ):
+              await self._force_reconnect(
+                  f"speech inactive for {now - speech_ref:.0f}s"
+                  f" (started {now - dm.last_user_speech_start:.0f}s ago) and"
+                  f" the server has been silent for {since_msg:.0f}s"
+              )
+              await asyncio.sleep(self._SPEECH_STALL_S)
+              continue
         if (
             self._heartbeat_in_flight
             and self._last_heartbeat_sent_time

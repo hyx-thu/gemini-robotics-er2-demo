@@ -1184,6 +1184,11 @@ async def websocket_endpoint(
                         "client_vad_barge_in"
                     )
                   continue
+                if msg_type == "mic_stopped":
+                  sess = app.state.active_session
+                  if sess is not None and sess.observation is not None:
+                    await sess.observation.end_audio_stream("client_mic_stopped")
+                  continue
                 if msg_type == "video_source":
                   logger.info(
                       "Client video_source set to %s", payload.get("source")
