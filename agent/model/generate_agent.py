@@ -5,10 +5,9 @@ Shared engine for the two non-streaming model modes:
 * ``gemini-4-argon`` cascade: Gemini ASR (Live transcription) -> Argon
   generateContent -> our TTS, wrapped as a Live-compatible stream
   (model/cascade_client.py) so the rest of the agent is unchanged.
-* ``gemini-4-live+er2`` / ``gemini-4-live+hydrogen``: Gemini 4 Live talks to
-  the user and delegates robot tasks to Gemini Robotics-ER 2 or Gemini 4
-  Hydrogen (non-streaming), which runs its own plan/act loop through this
-  engine (core/er_orchestrator.py).
+* ``gemini-4-live+er2``: Gemini 4 Live talks to the user and delegates robot
+  tasks to Gemini Robotics-ER 2 (non-streaming), which runs its own plan/act
+  loop through this engine (core/er_orchestrator.py).
 
 The engine only manages the conversation history and the HTTP call; tool
 execution belongs to the caller. Models available on Vertex AI are

@@ -324,7 +324,6 @@ CASCADE_MODELS = frozenset({
 # delegates robot task orchestration to a non-streaming model used as a tool.
 ORCHESTRATED_MODELS: dict[str, tuple[str, str]] = {
     "gemini-4-live+er2": ("gemini-4-live", "gemini-robotics-er-2-preview"),
-    "gemini-4-live+hydrogen": ("gemini-4-live", "gemini-4-hydrogen"),
 }
 
 

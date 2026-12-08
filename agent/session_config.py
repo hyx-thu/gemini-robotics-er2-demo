@@ -164,8 +164,7 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
     ),
     # Gemini 4 Hydrogen (GA on Gemini Enterprise Agent Platform / Vertex AI
     # global generateContent): runs via CascadeClient (Vertex ASR -> Hydrogen
-    # REST -> server TTS) when selected directly, or via ErOrchestrator in
-    # gemini-4-live+hydrogen. Rejects MINIMAL and thinkingBudget=0 (HTTP 400).
+    # REST -> server TTS). Rejects MINIMAL and thinkingBudget=0 (HTTP 400).
     "gemini-4-hydrogen": ModelSpec(
         name="gemini-4-hydrogen",
         thinking_level="low",
@@ -186,16 +185,6 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
     # orchestration is delegated to gemini-robotics-er-2-preview via robot_task.
     "gemini-4-live+er2": ModelSpec(
         name="gemini-4-live+er2",
-        thinking_level="none",
-        supports_thinking=False,
-        supports_blocking_tools=True,
-        supported_thinking_levels=("none",),
-        heartbeat_native=False,
-    ),
-    # Gemini 4 Live (fast Talker-only mode) talks to the user; robot task
-    # orchestration is delegated to gemini-4-hydrogen via robot_task.
-    "gemini-4-live+hydrogen": ModelSpec(
-        name="gemini-4-live+hydrogen",
         thinking_level="none",
         supports_thinking=False,
         supports_blocking_tools=True,
