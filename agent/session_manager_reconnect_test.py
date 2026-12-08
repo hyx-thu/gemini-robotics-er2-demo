@@ -261,6 +261,81 @@ class StreamRecoveryTest(unittest.IsolatedAsyncioTestCase):
     self.assertFalse(sm.client.streams[0].closed_locally)
     self.assertTrue(sm.decision_making.user_speaking.is_set())
 
+  async def test_health_loop_measures_stall_from_last_loud_audio(self):
+    sm, _ = await _make_manager(["ok"], self)
+    await sm._start_stream()  # pylint: disable=protected-access
+    sm._SPEECH_STALL_S = 0.2  # pylint: disable=protected-access
+    import time  # pylint: disable=g-import-not-at-top
+    now = time.monotonic()
+    sm.decision_making.user_speaking.set()
+    sm.decision_making.last_user_speech_start = now - 5.0
+    sm._last_server_msg_at = now - 5.0  # pylint: disable=protected-access
+
+    async def _speaking():
+      while True:
+        sm.observation.last_loud_audio_time = time.monotonic()
+        sm.observation.last_audio_time = sm.observation.last_loud_audio_time
+        await asyncio.sleep(0.05)
+
+    speaker = asyncio.create_task(_speaking())
+    task = asyncio.create_task(sm._stream_health_loop())  # pylint: disable=protected-access
+    await asyncio.sleep(1.3)
+    task.cancel()
+    speaker.cancel()
+    self.assertFalse(sm.client.streams[0].closed_locally)
+    self.assertTrue(sm.decision_making.user_speaking.is_set())
+
+  async def test_health_loop_flushes_audio_stream_end_on_mic_gap(self):
+    sm, _ = await _make_manager(["ok"], self)
+    await sm._start_stream()  # pylint: disable=protected-access
+    sm._SPEECH_STALL_S = 10.0  # pylint: disable=protected-access
+    sm._AUDIO_GAP_FLUSH_S = 0.2  # pylint: disable=protected-access
+    import time  # pylint: disable=g-import-not-at-top
+    now = time.monotonic()
+    sm.decision_making.user_speaking.set()
+    sm.decision_making.last_user_speech_start = now - 1.0
+    sm._last_server_msg_at = now - 1.0  # pylint: disable=protected-access
+    sm.observation._audio_stream_open = True  # pylint: disable=protected-access
+    sm.observation.last_audio_time = now - 0.5
+
+    task = asyncio.create_task(sm._stream_health_loop())  # pylint: disable=protected-access
+    await asyncio.sleep(1.3)
+    task.cancel()
+    stream = sm.client.streams[0]
+    self.assertFalse(stream.closed_locally)
+    self.assertIn({"realtimeInput": {"audioStreamEnd": True}}, stream.sent)
+    self.assertFalse(sm.observation.has_open_audio_stream())
+
+  async def test_observation_end_audio_stream_fifo_and_dedup(self):
+    sm, _ = await _make_manager(["ok"], self)
+    await sm._start_stream()  # pylint: disable=protected-access
+    sm.observation.send_audio_task = asyncio.create_task(
+        sm.observation._send_audio()  # pylint: disable=protected-access
+    )
+    self.addCleanup(sm.observation.send_audio_task.cancel)
+
+    # Queue PCM chunk, then mic_stopped twice (should emit audio, then 1 audioStreamEnd).
+    pcm = b"\x10\x00" * 160
+    sm.observation.audio_queue.put_nowait(pcm)
+    await sm.observation.end_audio_stream("client_mic_stopped")
+    await sm.observation.end_audio_stream("client_mic_stopped")
+    await asyncio.sleep(0.1)
+
+    sent = sm.client.streams[0].sent
+    rt_msgs = [m["realtimeInput"] for m in sent if "realtimeInput" in m]
+    self.assertEqual(2, len(rt_msgs))
+    self.assertIn("audio", rt_msgs[0])
+    self.assertEqual({"audioStreamEnd": True}, rt_msgs[1])
+    self.assertFalse(sm.observation.has_open_audio_stream())
+
+    # Second call with no new audio stays a no-op.
+    await sm.observation.end_audio_stream("redundant")
+    await asyncio.sleep(0.05)
+    rt_msgs_after = [
+        m["realtimeInput"] for m in sm.client.streams[0].sent if "realtimeInput" in m
+    ]
+    self.assertEqual(2, len(rt_msgs_after))
+
   async def test_vertex_live_setup_rejection_falls_back_to_aistudio(self):
     from unittest import mock
     from model import live_api_client

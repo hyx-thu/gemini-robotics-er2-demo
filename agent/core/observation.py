@@ -77,6 +77,13 @@ class Observation:
     # threshold (observed idle noise peaks at ~100–300, speech at 17k–31k).
     self.mic_active_peak_threshold = 2000
     self.last_loud_audio_time = 0.0
+    # Monotonic timestamp of the most recent PCM chunk forwarded to the model,
+    # plus whether the upstream realtime audio stream is currently open (needs
+    # audioStreamEnd when the user turns the microphone off so server VAD does
+    # not freeze mid-SPEECH).
+    self.last_audio_time = 0.0
+    self._audio_stream_open = False
+    self._audio_stream_end_pending = False
     self._utterance_pcm = bytearray()
     self._last_utterance_pcm: bytes = b""
     self._last_speech_chunk_time = 0.0
@@ -200,10 +207,62 @@ class Observation:
       self._send_failures[kind] = 0
     return True
 
+  def has_open_audio_stream(self) -> bool:
+    """True when PCM audio was sent since the last audioStreamEnd / reset."""
+    return self._audio_stream_open and not self._audio_stream_end_pending
+
+  def reset_audio_stream_state(self) -> None:
+    """Reset per-socket audio stream tracking across a Live API reconnect."""
+    self._audio_stream_open = False
+    self._audio_stream_end_pending = False
+    self.last_audio_time = 0.0
+    self.last_loud_audio_time = 0.0
+
+  async def _deliver_audio_stream_end(self, reason: str) -> bool:
+    self._audio_stream_end_pending = False
+    if not self._audio_stream_open:
+      return False
+    self._audio_stream_open = False
+    logging.info("Sending audioStreamEnd to flush server VAD (reason=%s)", reason)
+    return await self._deliver(
+        "audio", {"realtimeInput": {"audioStreamEnd": True}}
+    )
+
+  async def end_audio_stream(self, reason: str = "mic_stopped") -> None:
+    """Signal microphone pause/stop to the Live API in FIFO order after queued PCM."""
+    if self._audio_stream_end_pending:
+      return
+    task = getattr(self, "send_audio_task", None)
+    if task is None or task.done():
+      await self._deliver_audio_stream_end(reason)
+      return
+    self._audio_stream_end_pending = True
+    marker = ("__audio_stream_end__", reason)
+    try:
+      self.audio_queue.put_nowait(marker)
+    except asyncio.QueueFull:
+      try:
+        self.audio_queue.get_nowait()
+      except asyncio.QueueEmpty:
+        pass
+      try:
+        self.audio_queue.put_nowait(marker)
+      except asyncio.QueueFull:
+        self._audio_stream_end_pending = False
+
   async def _send_audio(self):
     try:
       while True:
         chunk = await self.audio_queue.get()
+        if (
+            isinstance(chunk, tuple)
+            and len(chunk) == 2
+            and chunk[0] == "__audio_stream_end__"
+        ):
+          await self._deliver_audio_stream_end(str(chunk[1]))
+          continue
+        if not chunk:
+          continue
         msg = {
             "realtimeInput": {
                 "audio": {
@@ -215,11 +274,13 @@ class Observation:
 
         if not await self._deliver("audio", msg):
           continue
+        now_r = time.monotonic()
+        self._audio_stream_open = True
+        self.last_audio_time = now_r
         rec = getattr(self.session_manager, "recorder", None)
         if rec is not None:
           rec.audio(chunk)
         # Diagnostic: forwarded audio rate (16 kHz mono int16 = 32000 B/s).
-        now_r = time.monotonic()
         self._rate_bytes = getattr(self, "_rate_bytes", 0) + len(chunk)
         self._rate_chunks = getattr(self, "_rate_chunks", 0) + 1
         start = getattr(self, "_rate_start", 0.0) or now_r

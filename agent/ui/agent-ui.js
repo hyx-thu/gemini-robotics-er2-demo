@@ -3435,6 +3435,9 @@ micBtn.onclick = async (ev) => {
   }
   if (mediaHandler.isRecording) {
     mediaHandler.stopAudio();
+    if (geminiClient.isConnected()) {
+      geminiClient.send(JSON.stringify({ type: 'mic_stopped' }));
+    }
     micBtn.classList.remove('active');
     micBtn.title = 'Start Microphone';
     if (userInitiated) {
