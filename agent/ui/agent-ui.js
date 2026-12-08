@@ -50,9 +50,8 @@ const ENDPOINT_MODELS = {
     { model: 'models/gemini-4-live', label: 'models/gemini-4-live (Fast / Hydrogen Thinking)', modality: 'AUDIO', textOnly: false },
     // Cascade: Gemini ASR -> gemini-4-argon (generateContent) -> server TTS.
     { model: 'models/gemini-4-argon', label: 'gemini-4-argon (ASR + TTS cascade)', modality: 'TEXT', textOnly: true },
-    // Gemini 4 Live (fast Talker-only) for voice + light tools; ER2 or Hydrogen plans robot tasks.
-    { model: 'models/gemini-4-live+er2', label: 'gemini-4-live + ER2 planner (Live API + Gemini Platform)', modality: 'AUDIO', textOnly: false },
-    { model: 'models/gemini-4-live+hydrogen', label: 'gemini-4-live + Hydrogen planner (Live API + Gemini Platform)', modality: 'AUDIO', textOnly: false }
+    // Gemini 4 Live (fast Talker-only) for voice + light tools; ER2 plans robot tasks.
+    { model: 'models/gemini-4-live+er2', label: 'gemini-4-live + ER2 planner (Live API + Gemini Platform)', modality: 'AUDIO', textOnly: false }
   ]
 };
 
@@ -60,7 +59,8 @@ const LEGACY_MODEL_MIGRATIONS = {
   'models/gemini-3.8-live': 'models/gemini-4-live',
   'models/gemini-3.8-live-extended-thinking': 'models/gemini-4-live',
   'models/gemini-3.8-live+er2': 'models/gemini-4-live+er2',
-  'models/gemini-3.8-live+hydrogen': 'models/gemini-4-live+hydrogen',
+  'models/gemini-3.8-live+hydrogen': 'models/gemini-4-live',
+  'models/gemini-4-live+hydrogen': 'models/gemini-4-live',
 };
 
 let selectedEndpointType =

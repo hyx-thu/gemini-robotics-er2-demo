@@ -47,7 +47,6 @@ class ThinkingLevelResolutionTest(unittest.TestCase):
     self.assertEqual("minimal", server.resolve_thinking_level("gemini-4-live", "minimal"))
     self.assertEqual("high", server.resolve_thinking_level("gemini-4-live", "xhigh"))
     self.assertEqual("none", server.resolve_thinking_level("gemini-4-live+er2"))
-    self.assertEqual("none", server.resolve_thinking_level("gemini-4-live+hydrogen"))
 
   def test_every_ui_level_is_accepted_as_override(self):
     """Every option in the UI dropdown must round-trip through resolution."""
@@ -84,7 +83,7 @@ class ThinkingSupportGuardTest(unittest.TestCase):
   """Models that reject thinkingConfig must always resolve to 'none'."""
 
   def test_unsupported_model_ignores_override(self):
-    for model in ("gemini-4-live+er2", "gemini-4-live+hydrogen", "gemini-3.8-live"):
+    for model in ("gemini-4-live+er2", "gemini-3.8-live"):
       for override in (None, "none", "low", "high"):
         with self.subTest(model=model, override=override):
           self.assertEqual(
@@ -361,20 +360,15 @@ class ModelCapabilityTest(unittest.TestCase):
     from model import live_api_client
     from model import vertex_rest
 
-    # 1. Registry & routing: standalone cascade + composite Gemini 4 Live+Hydrogen / +ER2.
+    # 1. Registry & routing: standalone Hydrogen cascade + Gemini 4 Live / Live+ER2.
     self.assertIn("gemini-4-live", session_config.KNOWN_MODELS)
     self.assertIn("gemini-4-hydrogen", session_config.KNOWN_MODELS)
     self.assertIn("gemini-4-live+er2", session_config.KNOWN_MODELS)
-    self.assertIn("gemini-4-live+hydrogen", session_config.KNOWN_MODELS)
+    self.assertNotIn("gemini-4-live+hydrogen", session_config.KNOWN_MODELS)
     self.assertIn("gemini-4-hydrogen", vertex_rest.VERTEX_REST_MODELS)
     self.assertIn("gemini-4-hydrogen", live_api_client.CASCADE_MODELS)
-    self.assertEqual(
-        "gemini-4-hydrogen",
-        live_api_client.orchestrator_model("models/gemini-4-live+hydrogen"),
-    )
-    self.assertEqual(
-        "gemini-4-live",
-        live_api_client.wire_model("models/gemini-4-live+hydrogen"),
+    self.assertIsNone(
+        live_api_client.orchestrator_model("models/gemini-4-live+hydrogen")
     )
     self.assertEqual(
         "gemini-robotics-er-2-preview",
@@ -452,7 +446,7 @@ class ModelCapabilityTest(unittest.TestCase):
     self.assertIn("gemini-4-live", defs["models"])
     self.assertIn("gemini-4-hydrogen", defs["models"])
     self.assertIn("gemini-4-live+er2", defs["models"])
-    self.assertIn("gemini-4-live+hydrogen", defs["models"])
+    self.assertNotIn("gemini-4-live+hydrogen", defs["models"])
     self.assertNotIn("gemini-3.8-live", defs["models"])
     self.assertNotIn("gemini-3.8-live-extended-thinking", defs["models"])
     self.assertEqual(
@@ -465,7 +459,6 @@ class ModelCapabilityTest(unittest.TestCase):
     )
     self.assertEqual("TEXT", server.resolve_response_modality("models/gemini-4-hydrogen", "AUDIO"))
     self.assertEqual("AUDIO", server.resolve_response_modality("models/gemini-4-live", "AUDIO"))
-    self.assertEqual("AUDIO", server.resolve_response_modality("models/gemini-4-live+hydrogen", "AUDIO"))
 
   def test_legacy_heartbeat_loop_respects_idle_skip_and_native_audio_generation(self):
     import os
