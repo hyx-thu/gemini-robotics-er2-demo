@@ -224,18 +224,26 @@ class ModelCapabilityTest(unittest.TestCase):
 
     self.assertIn("gemini-robotics-er-2-preview", vertex_rest.VERTEX_REST_MODELS)
     self.assertIn("gemini-robotics-er-2-preview", live_api_client.CASCADE_MODELS)
-    self.assertNotIn(
+    self.assertIn(
         "gemini-robotics-er-2-streaming-preview",
         live_api_client.VERTEX_LIVE_MODELS,
     )
-    self.assertFalse(
-        live_api_client.uses_vertex("models/gemini-robotics-er-2-streaming-preview")
+    self.assertEqual(
+        "global",
+        live_api_client.vertex_live_location(
+            "models/gemini-robotics-er-2-streaming-preview"
+        ),
     )
     with mock.patch.dict(
         os.environ,
         {"VERTEX_PROJECT": "test-proj", "LIVE_BACKEND": ""},
         clear=False,
     ), mock.patch.object(vertex_rest, "_token", return_value="tok"):
+      self.assertTrue(
+          live_api_client.uses_vertex(
+              "models/gemini-robotics-er-2-streaming-preview"
+          )
+      )
       self.assertTrue(
           vertex_rest.uses_vertex("models/gemini-robotics-er-2-preview")
       )
