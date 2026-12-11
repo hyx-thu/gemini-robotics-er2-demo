@@ -556,14 +556,26 @@ class ToolCallHandler:
     self._watchdog = self._build_watchdog(embodiment)
 
 
+  _SPEECH_COMPANION_TOOLS = frozenset({"make_gesture", "talk_motion"})
+
   async def _handle_tool_call(self, event: event_bus.Event) -> None:
     """Handle a TOOL_CALL event by executing all function calls and sending one batched toolResponse."""
     tool_call = event.data
     function_calls = tool_call.get("functionCalls", [])
+    has_user_send_message = (
+        self._enable_send_message_to_user
+        and any(
+            fc.get("name") == "send_message"
+            and (fc.get("args") or {}).get("target") == "user"
+            for fc in function_calls
+        )
+    )
     if len(function_calls) <= 1:
       for fc in function_calls:
         try:
-          await self._execute_single_tool(fc)
+          await self._execute_single_tool(
+              fc, silent_companion=has_user_send_message
+          )
         except Exception:  # pylint: disable=broad-except
           logging.exception('Tool call %s failed', fc.get("name", "unknown"))
       return
@@ -575,7 +587,9 @@ class ToolCallHandler:
 
     for fc in function_calls:
       try:
-        await self._execute_single_tool(fc, sink=collect)
+        await self._execute_single_tool(
+            fc, sink=collect, silent_companion=has_user_send_message
+        )
       except Exception:  # pylint: disable=broad-except
         logging.exception('Tool call %s failed', fc.get("name", "unknown"))
     if batched_responses:
@@ -744,7 +758,13 @@ class ToolCallHandler:
           }
     return None
 
-  async def _execute_single_tool(self, fc: dict, sink: Any = None) -> None:
+  async def _execute_single_tool(
+      self,
+      fc: dict,
+      sink: Any = None,
+      *,
+      silent_companion: bool = False,
+  ) -> None:
     """Execute a single function call and publish the result."""
     func_name = fc.get("name", "")
     args = dict(fc.get("args", {}) or {})
@@ -878,17 +898,28 @@ class ToolCallHandler:
       if func_name == "pick":
         result_dict = pick_response_for_model(result, post_action_frame_sent)
 
-      # Idle acknowledgements must not wake the model up again: deliver the
-      # response with SILENT scheduling so it is only appended to the
-      # context. Without this, each ack response re-triggers generation and
-      # the model acks again in a tight loop (~2 Hz), never completing the
-      # turn and burning ~6K prompt tokens per round.
+      # Idle acknowledgements and user-facing speech delivery (send_message to
+      # user, plus any social gesture batched alongside it) must not wake the
+      # model up again: deliver their responses with SILENT scheduling so they
+      # are only appended to context. Without this, Vertex Live immediately
+      # triggers a redundant second model turn after send_message (repeating the
+      # answer as plain modelTurn text) and ack loops tightly (~2 Hz).
       function_response: dict[str, Any] = {
           "id": call_id,
           "name": func_name,
           "response": result_dict,
       }
-      if func_name in event_bus.IDLE_TOOL_NAMES:
+      is_user_send_message_ok = (
+          func_name == "send_message"
+          and args.get("target") == "user"
+          and not str(result).startswith("Error:")
+      )
+      is_silent_response = (
+          func_name in event_bus.IDLE_TOOL_NAMES
+          or is_user_send_message_ok
+          or (silent_companion and func_name in self._SPEECH_COMPANION_TOOLS)
+      )
+      if is_silent_response:
         # v1beta FunctionResponse.scheduling (top level) is what the Live
         # API honours; omit for Thinker-Talker / non-blocking-only sessions
         # that reject function response scheduling with WebSocket 1007

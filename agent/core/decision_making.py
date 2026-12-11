@@ -208,6 +208,11 @@ class DecisionMaking:
     self.speaking = asyncio.Event()
     self._pending_tts_count = 0
     self._tts_queue: list[str] = []
+    # Streamed modelTurn text chunks (e.g. Vertex AI ER2 Live streams sub-word
+    # fragments across many messages). Buffer until generationComplete,
+    # turnComplete, or a toolCall so TTS synthesizes one fluent utterance
+    # instead of one separate API call per token fragment.
+    self._model_turn_text_buf: list[str] = []
     self._state_lock = asyncio.Lock()
     # Names of the tool calls issued by the model in the current turn. Used
     # to decide whether the turn did real work or was an idle ``ack`` turn.
@@ -271,6 +276,7 @@ class DecisionMaking:
 
   async def _cancel_active_tts(self) -> None:
     """Cancel the currently active TTS background task and clear queued speech."""
+    self._model_turn_text_buf.clear()
     async with self._state_lock:
       self._tts_queue.clear()
     task = self._active_tts_task
@@ -316,6 +322,15 @@ class DecisionMaking:
     text = str(event.data or "")
     if text and not _is_internal_heartbeat_text(text):
       await self.interrupt_tts_for_user("user_text_input")
+
+  async def _flush_model_turn_tts(self) -> None:
+    """Enqueue accumulated streamed modelTurn text as a single TTS utterance."""
+    if not self._model_turn_text_buf:
+      return
+    full_text = "".join(self._model_turn_text_buf).strip()
+    self._model_turn_text_buf.clear()
+    if full_text and not _is_internal_heartbeat_text(full_text):
+      await self._start_tts_task(full_text)
 
   async def _start_tts_task(self, text: str) -> None:
     """Enqueue assistant speech for sequential non-blocking TTS playback.
@@ -490,6 +505,8 @@ class DecisionMaking:
 
     # --- Tool call ---
     if "toolCall" in response:
+      # Flush any inline holding text accumulated before tool execution.
+      await self._flush_model_turn_tts()
       for fc in response["toolCall"].get("functionCalls", []):
         self._current_turn_tool_names.append(str(fc.get("name", "")))
       self._mark_first_response(close_utterance=False)
@@ -585,7 +602,7 @@ class DecisionMaking:
             continue
           self._mark_first_response()
           # Publish text event immediately so downstream handlers (UI,
-          # logging) receive it without waiting for TTS synthesis.
+          # logging) receive streamed tokens without waiting for TTS.
           await self._bus.publish(
               event_bus.Event(
                   type=event_bus.EventType.GEMINI_TEXT,
@@ -593,8 +610,9 @@ class DecisionMaking:
                   data={"text": part["text"]},
               )
           )
-          # Start TTS in a non-blocking background task.
-          await self._start_tts_task(part["text"])
+          # Buffer streamed token fragments; _flush_model_turn_tts() enqueues
+          # the cohesive utterance on generationComplete / turnComplete / toolCall.
+          self._model_turn_text_buf.append(part["text"])
 
     # Handle output transcription (native-audio models' spoken words to text).
     # Filter out internal heartbeat echoes, <no speech> placeholders, and
@@ -674,8 +692,14 @@ class DecisionMaking:
                 )
             )
 
+    # Flush buffered streamed modelTurn text as soon as generation completes
+    # (or at turnComplete if the backend omits generationComplete).
+    if server_content.get("generationComplete"):
+      await self._flush_model_turn_tts()
+
     # Handle turn complete.
     if server_content.get("turnComplete"):
+      await self._flush_model_turn_tts()
       tool_names = list(self._current_turn_tool_names)
       self._current_turn_tool_names = []  # Reset for next turn
       if not interaction_status:
@@ -720,6 +744,7 @@ class DecisionMaking:
 
     # Handle interruption.
     if server_content.get("interrupted"):
+      self._model_turn_text_buf.clear()
       self._reset_timing()
       # Cancel any active TTS playback immediately so audio stops as
       # soon as the user interrupts.

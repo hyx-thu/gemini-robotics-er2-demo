@@ -263,6 +263,65 @@ class DecisionMakingTest(unittest.IsolatedAsyncioTestCase):
     ]
     self.assertEqual("IDLE", turn_events[-1].data["interaction_status"])
 
+  async def test_streamed_model_turn_text_coalesces_into_single_tts_call(self):
+    import asyncio  # pylint: disable=g-import-not-at-top
+
+    bus = FakeBus()
+    spoken: list[str] = []
+
+    async def on_tts(text: str) -> None:
+      spoken.append(text)
+
+    router = decision_making.DecisionMaking(bus, text_output_callback=on_tts)
+
+    chunks = ["上海", "今天以多云", "为主，气温", "大概", "在6℃到", "10℃之间。"]
+    for ch in chunks:
+      await router._handle_server_content(
+          {"modelTurn": {"parts": [{"text": ch}]}}
+      )
+    await asyncio.sleep(0)
+
+    # UI receives streamed chunks immediately, but TTS waits for full turn.
+    text_events = [
+        e.data["text"]
+        for e in bus.events
+        if e.type == decision_making.event_bus.EventType.GEMINI_TEXT
+    ]
+    self.assertEqual(chunks, text_events)
+    self.assertEqual([], spoken)
+
+    # generationComplete flushes once; trailing turnComplete does not duplicate.
+    await router._handle_server_content({"generationComplete": True})
+    await router._handle_server_content({"turnComplete": True})
+    if router._active_tts_task is not None:
+      await router._active_tts_task
+    self.assertEqual(["上海今天以多云为主，气温大概在6℃到10℃之间。"], spoken)
+
+    # Interruption clears partial chunks so they are never spoken later.
+    await router._handle_server_content({"modelTurn": {"parts": [{"text": "部分"}]}})
+    await router._handle_server_content({"interrupted": True})
+    await router._handle_server_content({"turnComplete": True})
+    await asyncio.sleep(0)
+    self.assertEqual(1, len(spoken))
+
+    # A toolCall flushes any preceding inline holding text immediately.
+    await router._handle_server_content(
+        {"modelTurn": {"parts": [{"text": "好的，我先帮你查一下。"}]}}
+    )
+    await router._handle(
+        decision_making.event_bus.Event(
+            type=decision_making.event_bus.EventType.MODEL_RESPONSE,
+            source=decision_making.event_bus.EventSource.ASSISTANT,
+            data={"toolCall": {"functionCalls": [{"name": "google_search", "id": "c1"}]}},
+        )
+    )
+    if router._active_tts_task is not None:
+      await router._active_tts_task
+    self.assertEqual(
+        ["上海今天以多云为主，气温大概在6℃到10℃之间。", "好的，我先帮你查一下。"],
+        spoken,
+    )
+
 
 class LanguageLockTest(unittest.TestCase):
 
