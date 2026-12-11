@@ -956,6 +956,94 @@ class WatchdogHandlerTest(unittest.IsolatedAsyncioTestCase):
     self.assertNotEqual("skipped", w4.get("status"))
     self.assertEqual([("make_gesture", {"gesture": "high_wave"})], self.embodiment.calls)
 
+  async def test_send_message_to_user_and_companion_gesture_use_silent_scheduling(self):
+    eb = tool_call_handler.event_bus
+    self.handler._enable_send_message_to_user = True
+    self.session.messages.clear()
+
+    # 1. Batched [make_gesture, send_message(target="user")] -> BOTH SILENT so
+    #    Vertex Live does not wake up for a redundant second turn.
+    await self.handler._handle_tool_call(
+        eb.Event(
+            type=eb.EventType.TOOL_CALL,
+            source=eb.EventSource.ASSISTANT,
+            data={
+                "functionCalls": [
+                    {"id": "fc1", "name": "make_gesture", "args": {"gesture": "high_wave"}},
+                    {
+                        "id": "fc2",
+                        "name": "send_message",
+                        "args": {"target": "user", "message": "你好呀！"},
+                    },
+                ]
+            },
+        )
+    )
+    frs = self.session.messages[-1]["toolResponse"]["functionResponses"]
+    self.assertEqual(2, len(frs))
+    for fr in frs:
+      self.assertEqual("SILENT", fr.get("scheduling"), fr)
+      self.assertEqual("SILENT", fr["response"].get("scheduling"), fr)
+      self.assertNotIn("reply_language_rule", fr["response"])
+
+    # 2. Standalone send_message(target="user") -> SILENT.
+    self.session.messages.clear()
+    await self.handler._handle_tool_call(
+        eb.Event(
+            type=eb.EventType.TOOL_CALL,
+            source=eb.EventSource.ASSISTANT,
+            data={
+                "functionCalls": [
+                    {
+                        "id": "fc3",
+                        "name": "send_message",
+                        "args": {"target": "user", "message": "今天上海多云。"},
+                    },
+                ]
+            },
+        )
+    )
+    fr_sm = self.session.messages[-1]["toolResponse"]["functionResponses"][0]
+    self.assertEqual("SILENT", fr_sm.get("scheduling"))
+
+    # 3. Standalone make_gesture WITHOUT send_message -> NOT SILENT so the model
+    #    can still speak after gesturing.
+    self.session.messages.clear()
+    await self.handler._handle_tool_call(
+        eb.Event(
+            type=eb.EventType.TOOL_CALL,
+            source=eb.EventSource.ASSISTANT,
+            data={
+                "functionCalls": [
+                    {"id": "fc4", "name": "make_gesture", "args": {"gesture": "bow"}},
+                ]
+            },
+        )
+    )
+    fr_g = self.session.messages[-1]["toolResponse"]["functionResponses"][0]
+    self.assertNotIn("scheduling", fr_g)
+
+    # 4. send_message(target="user") error when disabled -> NOT SILENT.
+    self.handler._enable_send_message_to_user = False
+    self.session.messages.clear()
+    await self.handler._handle_tool_call(
+        eb.Event(
+            type=eb.EventType.TOOL_CALL,
+            source=eb.EventSource.ASSISTANT,
+            data={
+                "functionCalls": [
+                    {
+                        "id": "fc5",
+                        "name": "send_message",
+                        "args": {"target": "user", "message": "hello"},
+                    },
+                ]
+            },
+        )
+    )
+    fr_err = self.session.messages[-1]["toolResponse"]["functionResponses"][0]
+    self.assertNotIn("scheduling", fr_err)
+
 
 if __name__ == "__main__":
   unittest.main()
