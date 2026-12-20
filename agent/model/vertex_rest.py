@@ -5,11 +5,14 @@ aiplatform.googleapis.com) wherever the model is available there, and the
 Gemini Developer API (AI Studio, API key) only as a fallback.
 
 Verified on Gemini Enterprise Agent Platform / Vertex AI (project
-elated-terminal-503102-u0) - all on the ``global`` location:
-  gemini-robotics-er-2-preview (Public Preview on Gemini Platform),
-  gemini-4-hydrogen (GA on Gemini Platform),
-  gemini-3.8-flash-tts, gemini-3.8-flash-lite-tts, gemini-4-argon,
-  gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.5-transcribe.
+elated-terminal-503102-u0):
+  global (`aiplatform.googleapis.com`):
+    gemini-robotics-er-2-preview, gemini-helium, gemini-4-neon,
+    gemini-4-hydrogen, gemini-4-argon, gemini-4-carbon,
+    gemini-3.8-flash-lite-tts, gemini-3.8-flash-tts,
+    gemini-3.5-flash-lite, gemini-3.8-flash, gemini-3.5-transcribe
+  us multi-region (`aiplatform.us.rep.googleapis.com`):
+    gemini-transcribe-1, gemini-embedding-2
 
 Auth is ADC (Cloud Run service account, needs roles/aiplatform.user). If a
 Vertex call fails with an auth / not-found style error, that model is
@@ -28,14 +31,28 @@ logger = logging.getLogger(__name__)
 
 VERTEX_REST_MODELS = frozenset({
     "gemini-robotics-er-2-preview",
+    "gemini-helium",
+    "gemini-4-neon",
     "gemini-4-hydrogen",
-    "gemini-3.8-flash-tts",
-    "gemini-3.8-flash-lite-tts",
     "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.8-flash-tts",
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
+    "gemini-transcribe-1",
     "gemini-3.5-transcribe",
+    "gemini-embedding-2",
 })
+
+# Models whose Vertex AI GA availability is on the `us` multi-region endpoint
+# (`aiplatform.us.rep.googleapis.com`) rather than `global`.
+VERTEX_REST_LOCATIONS: dict[str, str] = {
+    "gemini-transcribe-1": "us",
+    "gemini-embedding-2": "us",
+}
+
+_MULTI_REGION_LOCATIONS = frozenset({"us", "eu"})
 
 _AISTUDIO_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
 _SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
@@ -52,6 +69,22 @@ _disabled: set[str] = set()
 
 def _vertex_project() -> str | None:
   return os.environ.get("VERTEX_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT")
+
+
+def vertex_host(location: str) -> str:
+  """Return the official Vertex AI API hostname for ``location``."""
+  if location == "global":
+    return "aiplatform.googleapis.com"
+  if location in _MULTI_REGION_LOCATIONS:
+    return f"aiplatform.{location}.rep.googleapis.com"
+  return f"{location}-aiplatform.googleapis.com"
+
+
+def location_for(model: str) -> str:
+  name = model.removeprefix("models/")
+  if name in VERTEX_REST_LOCATIONS:
+    return os.environ.get("VERTEX_MULTI_REGION_LOCATION", VERTEX_REST_LOCATIONS[name])
+  return _location()
 
 
 def _location() -> str:
@@ -84,8 +117,8 @@ def endpoint(
   name = model.removeprefix("models/")
   if uses_vertex(name):
     try:
-      loc = _location()
-      host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
+      loc = location_for(name)
+      host = vertex_host(loc)
       url = (
           f"https://{host}/v1/projects/{_vertex_project()}/locations/{loc}"
           f"/publishers/google/models/{name}:{method}"

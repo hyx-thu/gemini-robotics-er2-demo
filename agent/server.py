@@ -727,13 +727,14 @@ async def api_agent_config(
   # Config.
   target_model = model or config.model
   orch_model = live_api_client.orchestrator_model(target_model)
-  if live_api_client.uses_vertex(target_model):
-    loc = live_api_client.vertex_live_location(target_model)
-    host = (
-        "aiplatform.googleapis.com"
-        if loc == "global"
-        else f"{loc}-aiplatform.googleapis.com"
+  if live_api_client.uses_live_interactions(target_model):
+    service_address = (
+        "generativelanguage.googleapis.com"
+        " (Live Interactions API · Full-Duplex · key)"
     )
+  elif live_api_client.uses_vertex(target_model):
+    loc = live_api_client.vertex_live_location(target_model)
+    host = vertex_rest.vertex_host(loc)
     if orch_model and vertex_rest.uses_vertex(orch_model):
       service_address = (
           f"{host} + aiplatform.googleapis.com/{orch_model}"
@@ -742,12 +743,8 @@ async def api_agent_config(
     else:
       service_address = f"{host} (Gemini Platform / Vertex AI · OAuth)"
   elif vertex_rest.uses_vertex(target_model):
-    loc = os.environ.get("VERTEX_GENAI_LOCATION", "global")
-    host = (
-        "aiplatform.googleapis.com"
-        if loc == "global"
-        else f"{loc}-aiplatform.googleapis.com"
-    )
+    loc = vertex_rest.location_for(target_model)
+    host = vertex_rest.vertex_host(loc)
     service_address = f"{host} (Gemini Platform / Vertex AI · OAuth)"
   elif orch_model and vertex_rest.uses_vertex(orch_model):
     service_address = (
@@ -973,6 +970,10 @@ async def websocket_endpoint(
 
     er_orchestrator_config = None
     heartbeat_enabled = config.heartbeat_enabled
+    if session_config.is_full_duplex(resolved_model):
+      # Full-duplex Live Interactions streams do not accept discrete text turns
+      # (heartbeats); the client maintains a continuous audio/video stream.
+      heartbeat_enabled = False
     if orchestrator_model:
       live_tools, er_tools = tools_lib.split_for_orchestration(agent_tools)
       agent_tools = live_tools
@@ -1186,7 +1187,11 @@ async def websocket_endpoint(
                   continue
                 if msg_type == "mic_stopped":
                   sess = app.state.active_session
-                  if sess is not None and sess.observation is not None:
+                  if (
+                      sess is not None
+                      and sess.observation is not None
+                      and not session_config.is_full_duplex(sess.model)
+                  ):
                     await sess.observation.end_audio_stream("client_mic_stopped")
                   continue
                 if msg_type == "video_source":

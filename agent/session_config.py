@@ -137,15 +137,29 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
     # replacing both gemini-3.8-live and gemini-3.8-live-extended-thinking.
     # - thinking_level "none" / "minimal": fast Talker-only mode (>3x lower TTFA,
     #   supports BLOCKING + NON_BLOCKING tools and response scheduling).
-    # - thinking_level "low" / "medium" / "high": deeper thinking mode backed by
-    #   Talker (v4xs Rev26) + Gemini 4 Hydrogen Thinker (v5s A2A); requires
-    #   NON_BLOCKING tools and omits response scheduling (no XHIGH / budget).
-    "gemini-4-live": ModelSpec(
-        name="gemini-4-live",
+    # Gemini Live 1 (GA): unified BidiGenerateContent Live API model replacing
+    # gemini-4-live.
+    # - thinking_level "none" / "minimal": fast Talker-only mode (supports
+    #   BLOCKING tools and response scheduling).
+    # - thinking_level "low" / "medium" / "high": deeper Thinker-Talker mode;
+    #   requires NON_BLOCKING tools and omits response scheduling.
+    "gemini-live-1": ModelSpec(
+        name="gemini-live-1",
         thinking_level="low",
         supports_thinking=True,
         supports_blocking_tools=True,
         supported_thinking_levels=("none", "minimal", "low", "medium", "high"),
+        heartbeat_native=False,
+    ),
+    # Gemini Live Duplex 1 (GA): full-duplex overlapping audio + 1 FPS video
+    # over the Live Interactions API WebSocket (`v1beta/interactions/live`).
+    # Accepts thinking_level low / medium / high only (no none / minimal).
+    "gemini-live-duplex-1": ModelSpec(
+        name="gemini-live-duplex-1",
+        thinking_level="medium",
+        supports_thinking=True,
+        supports_blocking_tools=False,
+        supported_thinking_levels=("low", "medium", "high"),
         heartbeat_native=False,
     ),
     "gemini-robotics-er-2-streaming-preview": ModelSpec(
@@ -155,36 +169,38 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
     ),
     # Public Preview on Gemini Enterprise Agent Platform (Vertex AI global
     # generateContent); runs via CascadeClient (Vertex ASR -> ER2 REST -> TTS)
-    # when selected directly, or via ErOrchestrator in gemini-4-live+er2.
+    # when selected directly, or via ErOrchestrator in gemini-live-1+er2.
     "gemini-robotics-er-2-preview": ModelSpec(
         name="gemini-robotics-er-2-preview",
         thinking_level="low",
         response_modalities=("TEXT",),
         heartbeat_native=True,
     ),
-    # Gemini 4 Hydrogen (GA on Gemini Enterprise Agent Platform / Vertex AI
-    # global generateContent): runs via CascadeClient (Vertex ASR -> Hydrogen
-    # REST -> server TTS). Rejects MINIMAL and thinkingBudget=0 (HTTP 400).
-    "gemini-4-hydrogen": ModelSpec(
-        name="gemini-4-hydrogen",
+    # Gemini Helium (GA on Gemini Enterprise Agent Platform / Vertex AI global
+    # generateContent, successor to gemini-4-hydrogen): runs via CascadeClient
+    # (Vertex ASR -> Helium REST -> server TTS). Supports minimal..xhigh.
+    "gemini-helium": ModelSpec(
+        name="gemini-helium",
+        thinking_level="low",
+        supported_thinking_levels=("minimal", "low", "medium", "high", "xhigh"),
+        response_modalities=("TEXT",),
+        heartbeat_native=False,
+    ),
+    # Gemini 4 Neon (GA on Gemini Enterprise Agent Platform / Vertex AI global
+    # generateContent, successor to deprecated gemini-4-argon): runs via
+    # CascadeClient (Vertex ASR -> Neon REST -> server TTS). Rejects MINIMAL
+    # and thinkingBudget=0 (HTTP 400).
+    "gemini-4-neon": ModelSpec(
+        name="gemini-4-neon",
         thinking_level="low",
         supported_thinking_levels=("low", "medium", "high", "xhigh"),
         response_modalities=("TEXT",),
         heartbeat_native=False,
     ),
-    # Cascade: Gemini ASR (gemini-3.5-transcribe-live) -> gemini-4-argon via
-    # generateContent -> our TTS (model/cascade_client.py). Not a Live model.
-    "gemini-4-argon": ModelSpec(
-        name="gemini-4-argon",
-        thinking_level="low",          # MINIMAL and thinkingBudget=0 rejected (400)
-        supported_thinking_levels=("low", "medium", "high"),
-        response_modalities=("TEXT",),
-        heartbeat_native=False,
-    ),
-    # Gemini 4 Live (fast Talker-only mode) talks to the user; robot task
+    # Gemini Live 1 (fast Talker-only mode) talks to the user; robot task
     # orchestration is delegated to gemini-robotics-er-2-preview via robot_task.
-    "gemini-4-live+er2": ModelSpec(
-        name="gemini-4-live+er2",
+    "gemini-live-1+er2": ModelSpec(
+        name="gemini-live-1+er2",
         thinking_level="none",
         supports_thinking=False,
         supports_blocking_tools=True,
@@ -209,8 +225,39 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
 }
 
 # Legacy model specs kept out of KNOWN_MODELS (not shown in /api/server_defaults)
-# so custom-model users typing an older 3.8 Live ID still avoid 1007 errors.
+# so custom-model users or bookmarks referencing older model IDs still avoid
+# 1007 / HTTP 400 errors.
 _LEGACY_MODEL_SPECS: dict[str, ModelSpec] = {
+    "gemini-4-live": ModelSpec(
+        name="gemini-4-live",
+        thinking_level="low",
+        supports_thinking=True,
+        supports_blocking_tools=True,
+        supported_thinking_levels=("none", "minimal", "low", "medium", "high"),
+        heartbeat_native=False,
+    ),
+    "gemini-4-live+er2": ModelSpec(
+        name="gemini-4-live+er2",
+        thinking_level="none",
+        supports_thinking=False,
+        supports_blocking_tools=True,
+        supported_thinking_levels=("none",),
+        heartbeat_native=False,
+    ),
+    "gemini-4-hydrogen": ModelSpec(
+        name="gemini-4-hydrogen",
+        thinking_level="low",
+        supported_thinking_levels=("low", "medium", "high", "xhigh"),
+        response_modalities=("TEXT",),
+        heartbeat_native=False,
+    ),
+    "gemini-4-argon": ModelSpec(
+        name="gemini-4-argon",
+        thinking_level="low",
+        supported_thinking_levels=("low", "medium", "high"),
+        response_modalities=("TEXT",),
+        heartbeat_native=False,
+    ),
     "gemini-3.8-live": ModelSpec(
         name="gemini-3.8-live",
         thinking_level="none",
@@ -252,20 +299,26 @@ def clamp_thinking_level(model_name: str, requested: str | None) -> str:
   return spec.thinking_level
 
 
+def is_full_duplex(model_name: str) -> bool:
+  """Return True for full-duplex Live Interactions models (e.g. gemini-live-duplex-1)."""
+  norm = (model_name or "").removeprefix("models/").lower()
+  return "duplex" in norm
+
+
 def uses_thinker_talker(
     model_name: str, thinking_level: str | None = None
 ) -> bool:
   """Return True when the Live session runs in split Thinker-Talker mode.
 
-  Gemini 4 Live dynamically switches to its Rev26 Talker + Hydrogen v5s
-  Thinker backend when ``thinking_level`` is LOW, MEDIUM, or HIGH, whereas
-  ``none`` / ``minimal`` run Talker-only fast mode. Legacy
+  Gemini Live 1 (and legacy Gemini 4 Live) dynamically switches to its
+  Thinker-Talker backend when ``thinking_level`` is LOW, MEDIUM, or HIGH,
+  whereas ``none`` / ``minimal`` run Talker-only fast mode. Legacy
   ``gemini-3.8-live-extended-thinking`` always uses Thinker-Talker.
   """
   norm = (model_name or "").removeprefix("models/").lower()
   if "extended-thinking" in norm:
     return True
-  if norm == "gemini-4-live":
+  if norm in ("gemini-live-1", "gemini-4-live"):
     resolved = clamp_thinking_level(norm, thinking_level)
     return resolved in ("low", "medium", "high")
   return False

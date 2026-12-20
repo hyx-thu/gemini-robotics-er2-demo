@@ -10,13 +10,14 @@ retriever (`search_knowledge_base`) combining:
      bilingual colloquial query-expansion synonyms (<2 ms, zero network deps),
      with salient-token out-of-KB rejection and unmatched-term detection so the
      model never fabricates ungrounded policies.
-  2. Optional semantic vector similarity (`text-embedding-005` on Vertex AI
-     `us-central1` with in-memory chunk caching and timeout guard), fused
+  2. Optional semantic vector similarity (`gemini-embedding-2` on Vertex AI
+     `us` multi-region with in-memory chunk caching and timeout guard), fused
      with BM25 via Reciprocal Rank Fusion (RRF).
 """
 
 from __future__ import annotations
 
+from concurrent import futures
 import hashlib
 import json
 import logging
@@ -846,15 +847,14 @@ def _find_unmatched_query_terms(
   return unmatched[:6]
 
 
+_EMBED_MODEL = "gemini-embedding-2"
+_EMBED_OUTPUT_DIM = 768
+
+
 def _vertex_embed_batch(texts: list[str], timeout_s: float = 1.1) -> list[list[float]] | None:
-  """Embed texts via Vertex AI `text-embedding-005` (`us-central1`) with chunked cache."""
+  """Embed texts via `gemini-embedding-2` (Vertex AI `us` or AI Studio fallback) with cache."""
   global _embed_disabled
   if _embed_disabled or os.environ.get("SCENARIO_RAG_EMBEDDINGS", "1") == "0":
-    return None
-  if os.environ.get("LIVE_BACKEND", "").lower() == "aistudio":
-    return None
-  project = vertex_rest._vertex_project()  # pylint: disable=protected-access
-  if not project:
     return None
 
   keys = [hashlib.sha256(t.encode("utf-8")).hexdigest()[:24] for t in texts]
@@ -864,40 +864,73 @@ def _vertex_embed_batch(texts: list[str], timeout_s: float = 1.1) -> list[list[f
     with _embed_lock:
       return [_embed_cache[k] for k in keys]
 
+  api_key = os.environ.get("GEMINI_API_KEY")
   try:
-    token = vertex_rest._token()  # pylint: disable=protected-access
-    loc = os.environ.get("VERTEX_LOCATION", "us-central1")
-    url = (
-        f"https://{loc}-aiplatform.googleapis.com/v1/projects/{project}"
-        f"/locations/{loc}/publishers/google/models/text-embedding-005:predict"
-    )
-    batch_size = 50
-    eff_timeout = 2.2 if len(missing_indices) > 5 else timeout_s
-    for start in range(0, len(missing_indices), batch_size):
-      sub_indices = missing_indices[start : start + batch_size]
-      payload = {
-          "instances": [{"content": texts[i][:1800]} for i in sub_indices]
-      }
-      req = urllib.request.Request(
-          url,
-          data=json.dumps(payload).encode("utf-8"),
-          headers={
-              "Content-Type": "application/json",
-              "Authorization": f"Bearer {token}",
-          },
-          method="POST",
-      )
-      with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-      preds = body.get("predictions") or []
-      if len(preds) != len(sub_indices):
-        return None
+    eff_timeout = 4.0 if len(missing_indices) > 5 else timeout_s
+    if vertex_rest.uses_vertex(_EMBED_MODEL):
+      url, headers, _ = vertex_rest.endpoint(_EMBED_MODEL, "embedContent", api_key)
+
+      def _embed_one(idx_pos: int) -> tuple[int, list[float] | None]:
+        payload = {
+            "content": {"parts": [{"text": texts[idx_pos][:1800]}]},
+            "outputDimensionality": _EMBED_OUTPUT_DIM,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+          body = json.loads(resp.read().decode("utf-8"))
+        vals = (body.get("embedding") or {}).get("values")
+        if not vals:
+          return idx_pos, None
+        return idx_pos, [float(x) for x in vals]
+
+      workers = min(16, len(missing_indices))
+      with futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_embed_one, missing_indices))
       with _embed_lock:
-        for idx_pos, pred in zip(sub_indices, preds):
-          vals = (pred.get("embeddings") or {}).get("values")
+        for idx_pos, vals in results:
           if not vals:
             return None
-          _embed_cache[keys[idx_pos]] = [float(x) for x in vals]
+          _embed_cache[keys[idx_pos]] = vals
+    elif api_key:
+      url, headers, _ = vertex_rest.endpoint(_EMBED_MODEL, "batchEmbedContents", api_key)
+      batch_size = 50
+      for start in range(0, len(missing_indices), batch_size):
+        sub_indices = missing_indices[start : start + batch_size]
+        payload = {
+            "requests": [
+                {
+                    "model": f"models/{_EMBED_MODEL}",
+                    "content": {"parts": [{"text": texts[i][:1800]}]},
+                    "outputDimensionality": _EMBED_OUTPUT_DIM,
+                }
+                for i in sub_indices
+            ]
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+          body = json.loads(resp.read().decode("utf-8"))
+        embeds = body.get("embeddings") or []
+        if len(embeds) != len(sub_indices):
+          return None
+        with _embed_lock:
+          for idx_pos, emb in zip(sub_indices, embeds):
+            vals = emb.get("values")
+            if not vals:
+              return None
+            _embed_cache[keys[idx_pos]] = [float(x) for x in vals]
+    else:
+      return None
+
     with _embed_lock:
       return [_embed_cache[k] for k in keys]
   except Exception as exc:  # pylint: disable=broad-except

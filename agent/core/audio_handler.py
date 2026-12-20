@@ -31,6 +31,11 @@ def _encode_wav(pcm_data: bytes) -> str:
   return f'data:audio/wav;base64,{audio_b64}'
 
 
+# Cap buffered replay PCM at ~40 s (24 kHz * 2 B/sample = 48 KB/s) so continuous
+# full-duplex audio streams cannot grow unboundedly between idle transitions.
+_MAX_BUFFER_BYTES = 2 * 1024 * 1024
+
+
 class AudioResponseHandler:
   """A handler that accumulates audio chunks and encodes them as WAV on turn complete.
 
@@ -62,7 +67,11 @@ class AudioResponseHandler:
     """Accumulate an audio chunk and forward to playback callback."""
     audio_data = event.data
     async with self._lock:
-      self._buffer += audio_data
+      if len(self._buffer) + len(audio_data) <= _MAX_BUFFER_BYTES:
+        self._buffer += audio_data
+      else:
+        combined = self._buffer + audio_data
+        self._buffer = combined[-_MAX_BUFFER_BYTES:]
     if self._audio_output_callback:
       await self._audio_output_callback(audio_data)
 

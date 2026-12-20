@@ -1,7 +1,7 @@
 """TTS client with Gemini native TTS (multilingual) and Cloud TTS fallback.
 
 Providers (selected via TTS_PROVIDER env var or constructor):
-  * "gemini" (default): Gemini TTS models (e.g. gemini-3.8-flash-tts) via the
+  * "gemini" (default): Gemini TTS models (e.g. gemini-3.8-flash-lite-tts) via the
     generateContent REST API. Auto-detects language (Chinese, English, Japanese,
     ... 24+ languages) and supports code-switching within one sentence.
   * "cloud": Google Cloud Text-to-Speech REST API (single-language voices such
@@ -28,7 +28,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 _DEFAULT_QUOTA_PROJECT = "robotics-hri"
-_DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
+_DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
 _GEMINI_PREBUILT_VOICES = {
     "zephyr", "puck", "charon", "kore", "fenrir", "leda", "orus", "aoede",
     "callirrhoe", "autonoe", "enceladus", "iapetus", "umbriel", "algieba",
@@ -100,9 +100,9 @@ def transcribe_audio_pcm(
     pcm_data: bytes,
     sample_rate: int = 16000,
     api_key: str | None = None,
-    model: str = "gemini-3.5-flash-lite",
+    model: str = "gemini-transcribe-1",
 ) -> str:
-  """Transcribe 16-bit mono PCM audio via Gemini Flash Lite REST API."""
+  """Transcribe 16-bit mono PCM audio via Gemini Transcribe REST API."""
   if not pcm_data or len(pcm_data) < sample_rate:  # <0.5s of audio
     return ""
   resolved_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("TTS_API_KEY")
@@ -116,22 +116,19 @@ def transcribe_audio_pcm(
     wf.setframerate(sample_rate)
     wf.writeframes(pcm_data)
   wav_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+  parts: list[dict] = [{"inlineData": {"mimeType": "audio/wav", "data": wav_b64}}]
+  if not model.removeprefix("models/").startswith("gemini-transcribe"):
+    parts.append({
+        "text": (
+            "Transcribe the spoken audio verbatim in its original"
+            " language (use Simplified Chinese characters for"
+            " Mandarin Chinese). Output ONLY the transcription text"
+            " with no spaces between Chinese characters, or an empty"
+            " string if there is no speech."
+        )
+    })
   payload = {
-      "contents": [{
-          "role": "user",
-          "parts": [
-              {"inlineData": {"mimeType": "audio/wav", "data": wav_b64}},
-              {
-                  "text": (
-                      "Transcribe the spoken audio verbatim in its original"
-                      " language (use Simplified Chinese characters for"
-                      " Mandarin Chinese). Output ONLY the transcription text"
-                      " with no spaces between Chinese characters, or an empty"
-                      " string if there is no speech."
-                  )
-              },
-          ]
-      }],
+      "contents": [{"role": "user", "parts": parts}],
       "generationConfig": {"temperature": 0.0},
   }
   from model import vertex_rest  # pylint: disable=g-import-not-at-top

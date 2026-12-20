@@ -1,12 +1,13 @@
 """Cascade "Live" stream: Gemini ASR -> non-Live LLM (generateContent) -> TTS.
 
-``gemini-4-argon`` is not a Live (bidi) model. This module wraps it behind
-the same streaming interface as ``GeminiLiveApiStream`` (Start / Send /
-HalfClose / Shutdown + Live JSON messages), so SessionManager, DecisionMaking,
+Non-Live models (``gemini-helium``, ``gemini-4-neon``, ``gemini-robotics-er-2-preview``,
+legacy ``gemini-4-hydrogen`` / ``gemini-4-argon``) are wrapped behind the same
+streaming interface as ``GeminiLiveApiStream`` (Start / Send / HalfClose /
+Shutdown + Live JSON messages), so SessionManager, DecisionMaking,
 ToolCallHandler, the heartbeat scheduler and the UI work unchanged:
 
 * realtimeInput.audio  -> forwarded to the Live transcription model
-  (``gemini-3.5-transcribe-live``); its voiceActivity / inputTranscription
+  (``gemini-transcribe-live-1``); its voiceActivity / inputTranscription
   messages are passed through, and at ACTIVITY_END the utterance becomes a
   user turn for the LLM.
 * realtimeInput.video  -> latest frame, attached to every LLM turn.
@@ -34,7 +35,7 @@ from model import live_api_client
 
 logger = logging.getLogger(__name__)
 
-ASR_MODEL = "gemini-3.5-transcribe-live"
+ASR_MODEL = "gemini-transcribe-live-1"
 # Tools whose response must not wake the model again (Live: SILENT).
 _IDLE_TOOLS = frozenset({"ack"})
 _MAX_ROUNDS = 8
@@ -176,13 +177,13 @@ class CascadeStream:
     threading.Thread(target=self._open_asr, daemon=True).start()
 
   def _asr_client(self):
-    """Vertex AI (global, ADC) first; AI Studio key as fallback."""
+    """Vertex AI (us multi-region, ADC) first; AI Studio key as fallback."""
     if self._client.asr_backend == "vertex":
       try:
         return live_api_client.VertexLiveApiClient(
             project=os.environ.get("VERTEX_PROJECT")
             or os.environ.get("GOOGLE_CLOUD_PROJECT"),
-            location=os.environ.get("VERTEX_ASR_LOCATION", "global"),
+            location=os.environ.get("VERTEX_ASR_LOCATION", "us"),
         ), "vertex"
       except Exception as e:  # pylint: disable=broad-except
         logger.warning("Cascade ASR: Vertex unavailable (%s); using AI Studio", e)
@@ -228,9 +229,14 @@ class CascadeStream:
       threading.Timer(0.5 * self._asr_failures, self._open_asr).start()
 
     asr.Start(on_msg, on_done)
-    # Vertex requires inputAudioTranscription for the ASR model (1007 else).
-    asr.Send({"setup": {"model": f"models/{self._client.asr_model}",
-                        "inputAudioTranscription": {}}})
+    # Vertex / Live ASR requires TEXT responseModalities + inputAudioTranscription.
+    asr.Send({
+        "setup": {
+            "model": f"models/{self._client.asr_model}",
+            "generationConfig": {"responseModalities": ["TEXT"]},
+            "inputAudioTranscription": {},
+        }
+    })
     if not ready.wait(10.0):
       logger.error("Cascade ASR (%s): no setupComplete (%s)", backend,
                    asr.close_reason)
