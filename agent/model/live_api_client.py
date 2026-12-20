@@ -12,7 +12,7 @@ Usage:
   stream = client.create_stream()
 
 WebSocket endpoint (API key sent as the x-goog-api-key header):
-  wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha
+  wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta
       .GenerativeService.BidiGenerateContent
 """
 
@@ -22,11 +22,13 @@ from typing import Any, Callable
 
 import websocket
 
+from model import vertex_rest
+
 logger = logging.getLogger(__name__)
 
 _LIVE_API_WSS_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
-    "google.ai.generativelanguage.v1alpha"
+    "google.ai.generativelanguage.v1beta"
     ".GenerativeService.BidiGenerateContent"
 )
 
@@ -251,11 +253,7 @@ class VertexLiveApiClient:
           " GOOGLE_CLOUD_PROJECT)."
       )
     self._project = project
-    host = (
-        "aiplatform.googleapis.com"
-        if location == "global"
-        else f"{location}-aiplatform.googleapis.com"
-    )
+    host = vertex_rest.vertex_host(location)
     self._url = (
         f"wss://{host}/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/"
         "BidiGenerateContent"
@@ -294,8 +292,8 @@ class VertexLiveApiClient:
 
 # Models served from Gemini Enterprise Agent Platform / Vertex AI (OAuth).
 # Everything else stays on the Gemini Developer API (API key).
-# gemini-4-live is currently served on the Gemini Developer API (AI Studio)
-# and not yet published as a Vertex publisher model.
+# gemini-live-1 and gemini-live-duplex-1 (plus legacy gemini-4-live) are served
+# on the Gemini Developer API (AI Studio) and not yet Vertex publisher models.
 # gemini-robotics-er-2-streaming-preview is in Public Preview on Vertex AI
 # global (2026-12-08) and routes to aiplatform.googleapis.com via OAuth.
 # If a Vertex Live model rejects setup, disable_vertex_live() switches it to
@@ -303,6 +301,12 @@ class VertexLiveApiClient:
 VERTEX_LIVE_MODELS = frozenset({
     "gemini-3.8-live",
     "gemini-robotics-er-2-streaming-preview",
+})
+
+# Models that require the Live Interactions API WebSocket
+# (`wss://generativelanguage.googleapis.com/v1beta/interactions/live`).
+LIVE_INTERACTIONS_MODELS = frozenset({
+    "gemini-live-duplex-1",
 })
 
 # Per-model Vertex Live location (gemini-robotics-er-2-streaming-preview is
@@ -316,6 +320,8 @@ _disabled_live_models: set[str] = set()
 
 # Non-Live LLMs run as a cascade: Gemini ASR -> generateContent -> our TTS.
 CASCADE_MODELS = frozenset({
+    "gemini-helium",
+    "gemini-4-neon",
     "gemini-4-hydrogen",
     "gemini-4-argon",
     "gemini-robotics-er-2-preview",
@@ -324,6 +330,7 @@ CASCADE_MODELS = frozenset({
 # Composite modes: "<live model>+<tag>" = the Live model talks to the user and
 # delegates robot task orchestration to a non-streaming model used as a tool.
 ORCHESTRATED_MODELS: dict[str, tuple[str, str]] = {
+    "gemini-live-1+er2": ("gemini-live-1", "gemini-robotics-er-2-preview"),
     "gemini-4-live+er2": ("gemini-4-live", "gemini-robotics-er-2-preview"),
 }
 
@@ -370,12 +377,20 @@ def uses_vertex(model: str) -> bool:
   return w in VERTEX_LIVE_MODELS and w not in _disabled_live_models
 
 
+def uses_live_interactions(model: str) -> bool:
+  """Whether this model uses the Live Interactions API WebSocket."""
+  return wire_model(model) in LIVE_INTERACTIONS_MODELS
+
+
 def make_client(model: str, api_key: str | None):
-  """Return the Live client (Vertex, Developer API or cascade) for ``model``."""
+  """Return the Live client (Vertex, Interactions, Developer API or cascade)."""
   import os  # pylint: disable=g-import-not-at-top
   if model.removeprefix("models/") in CASCADE_MODELS:
     from model import cascade_client  # pylint: disable=g-import-not-at-top
     return cascade_client.CascadeClient(model, api_key)
+  if uses_live_interactions(model):
+    from model import live_interactions_client  # pylint: disable=g-import-not-at-top
+    return live_interactions_client.LiveInteractionsApiClient(api_key=api_key)
   if uses_vertex(model):
     try:
       return VertexLiveApiClient(

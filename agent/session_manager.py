@@ -1297,6 +1297,10 @@ class SessionManager:
         since_msg = now - (self._last_server_msg_at or now)
         dm = self.decision_making
         obs = getattr(self, "observation", None)
+        if session_config.is_full_duplex(self.model):
+          # Full-duplex Live Interactions streams manage continuous audio with
+          # silence keepalive and do not use audioStreamEnd or heartbeat turns.
+          continue
         if dm is not None and dm.user_speaking.is_set():
           if (
               obs is not None

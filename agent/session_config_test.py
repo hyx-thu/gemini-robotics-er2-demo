@@ -365,15 +365,35 @@ class ModelCapabilityTest(unittest.TestCase):
     from model import live_api_client
     from model import vertex_rest
 
-    # 1. Registry & routing: standalone Hydrogen cascade + Gemini 4 Live / Live+ER2.
-    self.assertIn("gemini-4-live", session_config.KNOWN_MODELS)
-    self.assertIn("gemini-4-hydrogen", session_config.KNOWN_MODELS)
-    self.assertIn("gemini-4-live+er2", session_config.KNOWN_MODELS)
+    # 1. Registry & routing: new GA lineup (gemini-live-1, gemini-live-duplex-1,
+    #    gemini-helium, gemini-4-neon, gemini-live-1+er2) + legacy compatibility.
+    self.assertIn("gemini-live-1", session_config.KNOWN_MODELS)
+    self.assertIn("gemini-live-duplex-1", session_config.KNOWN_MODELS)
+    self.assertIn("gemini-helium", session_config.KNOWN_MODELS)
+    self.assertIn("gemini-4-neon", session_config.KNOWN_MODELS)
+    self.assertIn("gemini-live-1+er2", session_config.KNOWN_MODELS)
     self.assertNotIn("gemini-4-live+hydrogen", session_config.KNOWN_MODELS)
+    self.assertIn("gemini-helium", vertex_rest.VERTEX_REST_MODELS)
+    self.assertIn("gemini-4-neon", vertex_rest.VERTEX_REST_MODELS)
     self.assertIn("gemini-4-hydrogen", vertex_rest.VERTEX_REST_MODELS)
+    self.assertIn("gemini-transcribe-1", vertex_rest.VERTEX_REST_MODELS)
+    self.assertIn("gemini-embedding-2", vertex_rest.VERTEX_REST_MODELS)
+    self.assertIn("gemini-helium", live_api_client.CASCADE_MODELS)
+    self.assertIn("gemini-4-neon", live_api_client.CASCADE_MODELS)
     self.assertIn("gemini-4-hydrogen", live_api_client.CASCADE_MODELS)
+    self.assertTrue(live_api_client.uses_live_interactions("models/gemini-live-duplex-1"))
+    self.assertTrue(session_config.is_full_duplex("models/gemini-live-duplex-1"))
+    self.assertFalse(session_config.is_full_duplex("models/gemini-live-1"))
     self.assertIsNone(
         live_api_client.orchestrator_model("models/gemini-4-live+hydrogen")
+    )
+    self.assertEqual(
+        "gemini-robotics-er-2-preview",
+        live_api_client.orchestrator_model("models/gemini-live-1+er2"),
+    )
+    self.assertEqual(
+        "gemini-live-1",
+        live_api_client.wire_model("models/gemini-live-1+er2"),
     )
     self.assertEqual(
         "gemini-robotics-er-2-preview",
@@ -383,46 +403,74 @@ class ModelCapabilityTest(unittest.TestCase):
         "gemini-4-live",
         live_api_client.wire_model("models/gemini-4-live+er2"),
     )
+    self.assertFalse(live_api_client.uses_vertex("models/gemini-live-1"))
     self.assertFalse(live_api_client.uses_vertex("models/gemini-4-live"))
 
-    # 2. Vertex-first global endpoint for gemini-4-hydrogen.
+    # 2. Vertex-first endpoints (global for Helium/Neon/Hydrogen, us rep for Transcribe/Embedding).
     with mock.patch.dict(
         os.environ,
         {"VERTEX_PROJECT": "test-proj", "LIVE_BACKEND": ""},
         clear=False,
     ), mock.patch.object(vertex_rest, "_token", return_value="tok"):
+      self.assertTrue(vertex_rest.uses_vertex("models/gemini-helium"))
+      self.assertTrue(vertex_rest.uses_vertex("models/gemini-4-neon"))
       self.assertTrue(vertex_rest.uses_vertex("models/gemini-4-hydrogen"))
       url, headers, backend = vertex_rest.endpoint(
-          "models/gemini-4-hydrogen", "generateContent", "k"
+          "models/gemini-4-neon", "generateContent", "k"
       )
       self.assertEqual("vertex", backend)
       self.assertEqual(
           "https://aiplatform.googleapis.com/v1/projects/test-proj/"
           "locations/global/publishers/google/models/"
-          "gemini-4-hydrogen:generateContent",
+          "gemini-4-neon:generateContent",
           url,
       )
       self.assertEqual("Bearer tok", headers["Authorization"])
+      t_url, _, t_backend = vertex_rest.endpoint(
+          "models/gemini-transcribe-1", "generateContent", "k"
+      )
+      self.assertEqual("vertex", t_backend)
+      self.assertEqual(
+          "https://aiplatform.us.rep.googleapis.com/v1/projects/test-proj/"
+          "locations/us/publishers/google/models/"
+          "gemini-transcribe-1:generateContent",
+          t_url,
+      )
 
-    # 3. Thinking level guard: Hydrogen accepts low/medium/high/xhigh and
-    #    clamps none/minimal -> low (never emits thinkingBudget or MINIMAL).
+    # 3. Thinking level guards:
+    #    - Neon / Hydrogen accept low..xhigh and clamp none/minimal -> low.
+    #    - Helium accepts minimal..xhigh and clamps none -> low.
+    #    - Duplex 1 accepts low/medium/high (default medium).
     for ok_level in ("low", "medium", "high", "xhigh"):
       self.assertEqual(
           ok_level,
-          server.resolve_thinking_level("models/gemini-4-hydrogen", ok_level),
+          server.resolve_thinking_level("models/gemini-4-neon", ok_level),
       )
       self.assertEqual(
           {"thinkingLevel": ok_level.upper()},
-          session_config.build_rest_thinking_config("gemini-4-hydrogen", ok_level),
+          session_config.build_rest_thinking_config("gemini-4-neon", ok_level),
       )
     for bad_level in ("none", "minimal"):
       self.assertEqual(
           "low",
-          server.resolve_thinking_level("models/gemini-4-hydrogen", bad_level),
+          server.resolve_thinking_level("models/gemini-4-neon", bad_level),
       )
-      cfg = session_config.build_rest_thinking_config("gemini-4-hydrogen", bad_level)
+      cfg = session_config.build_rest_thinking_config("gemini-4-neon", bad_level)
       self.assertEqual({"thinkingLevel": "LOW"}, cfg)
       self.assertNotIn("thinkingBudget", cfg)
+
+    self.assertEqual("minimal", server.resolve_thinking_level("models/gemini-helium", "minimal"))
+    self.assertEqual("xhigh", server.resolve_thinking_level("models/gemini-helium", "xhigh"))
+    self.assertEqual("low", server.resolve_thinking_level("models/gemini-helium", "none"))
+
+    self.assertEqual("medium", server.resolve_thinking_level("models/gemini-live-duplex-1"))
+    self.assertEqual("medium", server.resolve_thinking_level("models/gemini-live-duplex-1", "minimal"))
+    self.assertEqual("high", server.resolve_thinking_level("models/gemini-live-duplex-1", "xhigh"))
+    self.assertEqual("low", server.resolve_thinking_level("models/gemini-live-1"))
+    self.assertTrue(session_config.uses_thinker_talker("models/gemini-live-1", "low"))
+    self.assertFalse(session_config.uses_thinker_talker("models/gemini-live-1", "minimal"))
+    self.assertFalse(session_config.supports_blocking_tools_for("models/gemini-live-1", "low"))
+    self.assertTrue(session_config.supports_blocking_tools_for("models/gemini-live-1", "minimal"))
 
     # ER2 still clamps unsupported xhigh -> high cleanly.
     self.assertEqual(
@@ -444,26 +492,39 @@ class ModelCapabilityTest(unittest.TestCase):
     self.assertEqual("Hydrogen", orch._tag)  # pylint: disable=protected-access
     self.assertEqual("hydrogen", orch._agent_id)  # pylint: disable=protected-access
 
-    # 5. /api/server_defaults exposes Gemini 4 Live, Hydrogen + supported thinking levels.
+    # 5. /api/server_defaults exposes the upgraded GA model lineup + thinking levels.
     app = server.create_app(server.ServerConfig(api_key="test-key"))
     client = testclient.TestClient(app)
     defs = client.get("/api/server_defaults").json()
-    self.assertIn("gemini-4-live", defs["models"])
-    self.assertIn("gemini-4-hydrogen", defs["models"])
-    self.assertIn("gemini-4-live+er2", defs["models"])
+    self.assertIn("gemini-live-1", defs["models"])
+    self.assertIn("gemini-live-duplex-1", defs["models"])
+    self.assertIn("gemini-helium", defs["models"])
+    self.assertIn("gemini-4-neon", defs["models"])
+    self.assertIn("gemini-live-1+er2", defs["models"])
     self.assertNotIn("gemini-4-live+hydrogen", defs["models"])
+    self.assertNotIn("gemini-4-argon", defs["models"])
     self.assertNotIn("gemini-3.8-live", defs["models"])
     self.assertNotIn("gemini-3.8-live-extended-thinking", defs["models"])
     self.assertEqual(
         ["none", "minimal", "low", "medium", "high"],
-        defs["thinking"]["gemini-4-live"]["levels"],
+        defs["thinking"]["gemini-live-1"]["levels"],
+    )
+    self.assertEqual(
+        ["low", "medium", "high"],
+        defs["thinking"]["gemini-live-duplex-1"]["levels"],
+    )
+    self.assertEqual(
+        ["minimal", "low", "medium", "high", "xhigh"],
+        defs["thinking"]["gemini-helium"]["levels"],
     )
     self.assertEqual(
         ["low", "medium", "high", "xhigh"],
-        defs["thinking"]["gemini-4-hydrogen"]["levels"],
+        defs["thinking"]["gemini-4-neon"]["levels"],
     )
-    self.assertEqual("TEXT", server.resolve_response_modality("models/gemini-4-hydrogen", "AUDIO"))
-    self.assertEqual("AUDIO", server.resolve_response_modality("models/gemini-4-live", "AUDIO"))
+    self.assertEqual("TEXT", server.resolve_response_modality("models/gemini-helium", "AUDIO"))
+    self.assertEqual("TEXT", server.resolve_response_modality("models/gemini-4-neon", "AUDIO"))
+    self.assertEqual("AUDIO", server.resolve_response_modality("models/gemini-live-1", "AUDIO"))
+    self.assertEqual("AUDIO", server.resolve_response_modality("models/gemini-live-duplex-1", "AUDIO"))
 
   def test_legacy_heartbeat_loop_respects_idle_skip_and_native_audio_generation(self):
     import os

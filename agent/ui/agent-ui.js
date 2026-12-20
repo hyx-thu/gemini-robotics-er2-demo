@@ -44,23 +44,29 @@ const ENDPOINT_MODELS = {
   gemini_live_api: [
     { model: 'models/gemini-robotics-er-2-streaming-preview', label: 'models/gemini-robotics-er-2-streaming-preview', modality: 'TEXT', textOnly: true },
     { model: 'models/gemini-robotics-er-2-preview', label: 'models/gemini-robotics-er-2-preview (Gemini Platform)', modality: 'TEXT', textOnly: true },
-    // Cascade: Gemini ASR -> gemini-4-hydrogen (Vertex AI global generateContent) -> server TTS.
-    { model: 'models/gemini-4-hydrogen', label: 'models/gemini-4-hydrogen (Gemini Platform · ASR + TTS)', modality: 'TEXT', textOnly: true },
-    // Unified Gemini 4 Live: NONE/MINIMAL = fast Talker-only; LOW/MEDIUM/HIGH = Hydrogen Thinker-Talker.
-    { model: 'models/gemini-4-live', label: 'models/gemini-4-live (Fast / Hydrogen Thinking)', modality: 'AUDIO', textOnly: false },
-    // Cascade: Gemini ASR -> gemini-4-argon (generateContent) -> server TTS.
-    { model: 'models/gemini-4-argon', label: 'gemini-4-argon (ASR + TTS cascade)', modality: 'TEXT', textOnly: true },
-    // Gemini 4 Live (fast Talker-only) for voice + light tools; ER2 plans robot tasks.
-    { model: 'models/gemini-4-live+er2', label: 'gemini-4-live + ER2 planner (Live API + Gemini Platform)', modality: 'AUDIO', textOnly: false }
+    // Cascade: Gemini Transcribe Live 1 -> gemini-helium (Vertex AI global generateContent) -> server TTS.
+    { model: 'models/gemini-helium', label: 'models/gemini-helium (Gemini Platform · ASR + TTS)', modality: 'TEXT', textOnly: true },
+    // Cascade: Gemini Transcribe Live 1 -> gemini-4-neon (Vertex AI global generateContent) -> server TTS.
+    { model: 'models/gemini-4-neon', label: 'models/gemini-4-neon (Gemini Platform · ASR + TTS)', modality: 'TEXT', textOnly: true },
+    // Unified Gemini Live 1 (GA): NONE/MINIMAL = fast Talker-only; LOW/MEDIUM/HIGH = Thinker-Talker.
+    { model: 'models/gemini-live-1', label: 'models/gemini-live-1 (Fast / Thinking)', modality: 'AUDIO', textOnly: false },
+    // Full-duplex overlapping audio + 1 FPS video via Live Interactions API WebSocket.
+    { model: 'models/gemini-live-duplex-1', label: 'models/gemini-live-duplex-1 (Full-Duplex Audio + Video)', modality: 'AUDIO', textOnly: false },
+    // Gemini Live 1 (fast Talker-only) for voice + light tools; ER2 plans robot tasks.
+    { model: 'models/gemini-live-1+er2', label: 'gemini-live-1 + ER2 planner (Live API + Gemini Platform)', modality: 'AUDIO', textOnly: false }
   ]
 };
 
 const LEGACY_MODEL_MIGRATIONS = {
-  'models/gemini-3.8-live': 'models/gemini-4-live',
-  'models/gemini-3.8-live-extended-thinking': 'models/gemini-4-live',
-  'models/gemini-3.8-live+er2': 'models/gemini-4-live+er2',
-  'models/gemini-3.8-live+hydrogen': 'models/gemini-4-live',
-  'models/gemini-4-live+hydrogen': 'models/gemini-4-live',
+  'models/gemini-4-argon': 'models/gemini-4-neon',
+  'models/gemini-4-hydrogen': 'models/gemini-helium',
+  'models/gemini-4-live': 'models/gemini-live-1',
+  'models/gemini-4-live+er2': 'models/gemini-live-1+er2',
+  'models/gemini-4-live+hydrogen': 'models/gemini-live-1',
+  'models/gemini-3.8-live': 'models/gemini-live-1',
+  'models/gemini-3.8-live-extended-thinking': 'models/gemini-live-1',
+  'models/gemini-3.8-live+er2': 'models/gemini-live-1+er2',
+  'models/gemini-3.8-live+hydrogen': 'models/gemini-live-1',
 };
 
 let selectedEndpointType =
@@ -108,8 +114,9 @@ function allowedThinkingLevels(model) {
     return info.levels;
   }
   const key = modelKey(model);
-  if (key === 'gemini-4-hydrogen') return ['low', 'medium', 'high', 'xhigh'];
-  if (key === 'gemini-4-argon') return ['low', 'medium', 'high'];
+  if (key === 'gemini-helium') return ['minimal', 'low', 'medium', 'high', 'xhigh'];
+  if (key === 'gemini-4-neon' || key === 'gemini-4-hydrogen') return ['low', 'medium', 'high', 'xhigh'];
+  if (key === 'gemini-live-duplex-1' || key === 'gemini-4-argon') return ['low', 'medium', 'high'];
   return ['none', 'minimal', 'low', 'medium', 'high'];
 }
 
@@ -297,8 +304,10 @@ function syncThinkingLevelForModel(model) {
       if (help) {
         const key = modelKey(model);
         const restricted = !allowed.includes('none') || allowed.includes('xhigh');
-        if (key === 'gemini-4-live') {
-          help.textContent = 'NONE / MINIMAL = Fast voice mode (Talker-only, lowest latency); LOW / MEDIUM / HIGH = Deeper thinking mode (Hydrogen Thinker-Talker). Saved immediately; takes effect on the next Connect.';
+        if (key === 'gemini-live-1' || key === 'gemini-4-live') {
+          help.textContent = 'NONE / MINIMAL = Fast voice mode (Talker-only, lowest latency); LOW / MEDIUM / HIGH = Deeper thinking mode (Thinker-Talker). Saved immediately; takes effect on the next Connect.';
+        } else if (key === 'gemini-live-duplex-1') {
+          help.textContent = 'Full-duplex overlapping audio + 1 FPS video via Live Interactions API. Supported levels: LOW / MEDIUM (default) / HIGH. Voice & camera input only.';
         } else {
           help.textContent = restricted
             ? `Supported levels for ${key}: ${allowed.map(l => l.toUpperCase()).join(' / ')}. Saved immediately; takes effect on the next Connect.`
