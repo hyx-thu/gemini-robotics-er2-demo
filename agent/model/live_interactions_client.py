@@ -79,6 +79,12 @@ def _lowercase_schema(node: Any) -> Any:
   return out
 
 
+# Tools that belong strictly to heartbeat / text-only sessions and add schema
+# clutter on full-duplex Live Interactions streams (which have no heartbeats
+# and stream native audio directly).
+_DUPLEX_EXCLUDED_TOOLS = frozenset({"ack", "send_message"})
+
+
 def convert_tools_to_interactions(tools: list[dict] | None) -> list[dict]:
   """Convert BidiGenerateContent tool groups to flat Live Interactions tools."""
   flat: list[dict] = []
@@ -90,6 +96,8 @@ def convert_tools_to_interactions(tools: list[dict] | None) -> list[dict]:
       for decl in decls:
         if not isinstance(decl, dict) or not decl.get("name"):
           continue
+        if decl["name"] in _DUPLEX_EXCLUDED_TOOLS:
+          continue
         entry: dict[str, Any] = {
             "type": "function",
             "name": decl["name"],
@@ -99,7 +107,11 @@ def convert_tools_to_interactions(tools: list[dict] | None) -> list[dict]:
         if params is not None:
           entry["parameters"] = _lowercase_schema(params)
         flat.append(entry)
-    elif group.get("type") == "function" and group.get("name"):
+    elif (
+        group.get("type") == "function"
+        and group.get("name")
+        and group.get("name") not in _DUPLEX_EXCLUDED_TOOLS
+    ):
       flat.append(_lowercase_schema(group))
   return flat
 
