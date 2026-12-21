@@ -167,6 +167,57 @@ class DecisionMakingTest(unittest.IsolatedAsyncioTestCase):
     self.assertGreater(bus.events[-1].data["utterance_id"], first_uid)
     self.assertEqual("Hello good morning", bus.events[-1].data["full_text"])
 
+  async def test_continuous_duplex_audio_does_not_split_user_transcript_bubble(self):
+    """Continuous inlineData audio chunks must not fragment user speech into multiple bubbles."""
+    import base64  # pylint: disable=g-import-not-at-top
+    bus = FakeBus()
+    router = decision_making.DecisionMaking(bus)
+    silence_b64 = base64.b64encode(b"\x00" * 2560).decode("ascii")
+
+    for chunk in ("你好", "今天", "上海", "天气", "怎么样"):
+      await router._handle_server_content({
+          "inputTranscription": {"text": chunk, "transcriptId": "t-u1"}
+      })
+      # Continuous full-duplex audio stream interleaved between every 1-2 chars
+      await router._handle_server_content({
+          "modelTurn": {
+              "parts": [{
+                  "inlineData": {
+                      "mimeType": "audio/pcm;rate=24000",
+                      "data": silence_b64,
+                  }
+              }]
+          }
+      })
+
+    user_events = [
+        e.data
+        for e in bus.events
+        if e.type == decision_making.event_bus.EventType.USER_TRANSCRIPT
+    ]
+    self.assertEqual(5, len(user_events))
+    uids = {e["utterance_id"] for e in user_events}
+    self.assertEqual(1, len(uids), f"Expected 1 unified bubble, got uids={uids}")
+    self.assertEqual("你好今天上海天气怎么样", user_events[-1]["full_text"])
+
+    # After the model speaks text and turns over, a new transcriptId opens bubble #2.
+    await router._handle_server_content({
+        "outputTranscription": {"text": "上海今天多云。"},
+        "turnComplete": True,
+    })
+    await router._handle_server_content({
+        "inputTranscription": {"text": "那明天呢", "transcriptId": "t-u2"}
+    })
+    user_events_after = [
+        e.data
+        for e in bus.events
+        if e.type == decision_making.event_bus.EventType.USER_TRANSCRIPT
+    ]
+    self.assertGreater(
+        user_events_after[-1]["utterance_id"], user_events[-1]["utterance_id"]
+    )
+    self.assertEqual("那明天呢", user_events_after[-1]["full_text"])
+
   async def test_sequential_tts_queue_plays_all_items_without_self_preempt(self):
     bus = FakeBus()
     spoken = []

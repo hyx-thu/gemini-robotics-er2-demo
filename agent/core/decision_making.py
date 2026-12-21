@@ -227,6 +227,8 @@ class DecisionMaking:
     self._utterance_open: bool = False
     self._utterance_garbled: bool = False
     self._utterance_text: str = ""
+    self._active_input_transcript_id: str = ""
+    self._last_input_transcript_at: float = 0.0
     self.last_transcript_garbled: bool = False
     self.last_garbled_utterance_id: int | None = None
     self._refine_task: asyncio.Task | None = None
@@ -588,7 +590,10 @@ class DecisionMaking:
           )
         elif "inlineData" in part:
           self._turn_had_audio = True
-          self._mark_first_response()
+          # Do not close an open user utterance on raw audio chunks: Live API
+          # audio arrives concurrently with trailing inputTranscription chunks,
+          # and full-duplex streams send continuous PCM while the user speaks.
+          self._mark_first_response(close_utterance=False)
           # Publish raw audio chunk — AudioResponseHandler accumulates.
           await self._bus.publish(
               event_bus.Event(
@@ -641,15 +646,33 @@ class DecisionMaking:
     # the model's native audio response starts. Only interrupt if server-side
     # 3P TTS from a previous turn is still actively speaking.
     if "inputTranscription" in server_content:
-      raw_text = server_content["inputTranscription"].get("text", "")
+      in_trans = server_content["inputTranscription"] or {}
+      raw_text = in_trans.get("text", "")
+      tid = str(in_trans.get("transcriptId") or "")
       if raw_text:
         if raw_text.strip() and self.speaking.is_set():
           await self.interrupt_tts_for_user("input_transcription")
-        if not self._utterance_open:
+        now = time.monotonic()
+        same_tid = bool(tid and tid == self._active_input_transcript_id)
+        # Split into a fresh utterance bubble when:
+        # 1) No utterance is open AND this is not a continuation of the same
+        #    explicit Live Interactions transcript_id; OR
+        # 2) More than 4 s of silence elapsed since the previous chunk and the
+        #    transcript_id changed (multi-turn speech with no model text yet).
+        gap_expired = (
+            self._utterance_open
+            and not same_tid
+            and self._last_input_transcript_at > 0.0
+            and (now - self._last_input_transcript_at) > 4.0
+        )
+        if (not self._utterance_open and not same_tid) or gap_expired:
           self._utterance_seq += 1
           self._utterance_open = True
           self._utterance_garbled = False
           self._utterance_text = ""
+        if tid:
+          self._active_input_transcript_id = tid
+        self._last_input_transcript_at = now
         uid = self._utterance_seq
         if is_garbled_input_transcription(raw_text) or self._utterance_garbled:
           if not self._utterance_garbled:
@@ -680,6 +703,9 @@ class DecisionMaking:
               self._utterance_text = f"{self._utterance_text} {clean_text}"
             else:
               self._utterance_text = f"{self._utterance_text}{clean_text}"
+            self._utterance_text = normalize_input_transcription(
+                self._utterance_text
+            )
             await self._bus.publish(
                 event_bus.Event(
                     type=event_bus.EventType.USER_TRANSCRIPT,

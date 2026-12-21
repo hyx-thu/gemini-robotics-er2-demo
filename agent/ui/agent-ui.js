@@ -2047,6 +2047,8 @@ function handleJsonMessage(msg) {
       const targetDiv = existingDiv;
       if (msg.replace) {
         targetDiv.textContent = msg.text;
+      } else if (msg.full_text) {
+        targetDiv.textContent = msg.full_text;
       } else {
         const combined = (targetDiv.textContent || '') + (msg.text || '');
         targetDiv.textContent = combined.replace(
@@ -2090,11 +2092,15 @@ function handleJsonMessage(msg) {
     const sameUtterance =
       uid === undefined || window._currentUserUtteranceId === uid;
     if (currentUserMessageDiv && !msg.replace && sameUtterance) {
-      const combined = (currentUserMessageDiv.textContent || '') + (msg.text || '');
-      currentUserMessageDiv.textContent = combined.replace(
-        /([\u4e00-\u9fff])\s+([\u4e00-\u9fff，。！？、；：])/g,
-        '$1$2'
-      );
+      if (msg.full_text) {
+        currentUserMessageDiv.textContent = msg.full_text;
+      } else {
+        const combined = (currentUserMessageDiv.textContent || '') + (msg.text || '');
+        currentUserMessageDiv.textContent = combined.replace(
+          /([\u4e00-\u9fff])\s+([\u4e00-\u9fff，。！？、；：])/g,
+          '$1$2'
+        );
+      }
       const updated = (currentUserMessageDiv.textContent || '').trim();
       if (updated && updated !== '🎤 正在识别语音…') {
         lastUserRequestText = updated;
