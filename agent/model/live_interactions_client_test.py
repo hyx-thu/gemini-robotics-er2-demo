@@ -208,7 +208,14 @@ class LiveInteractionsClientTest(unittest.TestCase):
         received[1]["serverContent"]["modelTurn"]["parts"][0]["inlineData"]["data"],
     )
     self.assertEqual(
-        {"serverContent": {"inputTranscription": {"text": "hello robot"}}},
+        {
+            "serverContent": {
+                "inputTranscription": {
+                    "text": "hello robot",
+                    "transcriptId": "t-u1",
+                }
+            }
+        },
         received[2],
     )
     self.assertEqual(

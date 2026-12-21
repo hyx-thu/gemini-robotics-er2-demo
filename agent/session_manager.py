@@ -2273,6 +2273,8 @@ class SessionManager:
           "type": "user_transcript",
           "text": event.data.get("text", ""),
       }
+      if event.data.get("full_text"):
+        d["full_text"] = event.data["full_text"]
       if event.data.get("replace"):
         d["replace"] = True
       if "utterance_id" in event.data:

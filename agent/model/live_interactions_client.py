@@ -245,7 +245,19 @@ class LiveInteractionsApiStream:
     if event_type == "output.audio.append":
       data = msg.get("data")
       if data:
-        self._had_output_since_idle = True
+        # Full-duplex streams send continuous silent/low-floor PCM even while
+        # listening; only mark model output active on real audible speech
+        # (or model transcript / tool calls) so idle ticks do not emit spurious
+        # turnComplete events that split the user's speech bubble.
+        try:
+          raw = base64.b64decode(data)
+          n = min(len(raw) // 2, 128)
+          if n > 0:
+            peak = max(abs(s) for s in struct.unpack_from(f"<{n}h", raw))
+            if peak > 400:
+              self._had_output_since_idle = True
+        except Exception:  # pylint: disable=broad-except
+          pass
         self._emit({
             "serverContent": {
                 "modelTurn": {
@@ -278,7 +290,10 @@ class LiveInteractionsApiStream:
           tid, str(msg.get("source") or "model").lower()
       )
       if src == "user":
-        self._emit({"serverContent": {"inputTranscription": {"text": text}}})
+        payload: dict[str, Any] = {"text": text}
+        if tid:
+          payload["transcriptId"] = tid
+        self._emit({"serverContent": {"inputTranscription": payload}})
       else:
         self._had_output_since_idle = True
         self._emit({"serverContent": {"outputTranscription": {"text": text}}})
