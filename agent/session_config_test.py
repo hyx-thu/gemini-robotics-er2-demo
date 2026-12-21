@@ -466,7 +466,7 @@ class ModelCapabilityTest(unittest.TestCase):
     self.assertEqual("medium", server.resolve_thinking_level("models/gemini-live-duplex-1"))
     self.assertEqual("medium", server.resolve_thinking_level("models/gemini-live-duplex-1", "minimal"))
     self.assertEqual("high", server.resolve_thinking_level("models/gemini-live-duplex-1", "xhigh"))
-    self.assertEqual("low", server.resolve_thinking_level("models/gemini-live-1"))
+    self.assertEqual("minimal", server.resolve_thinking_level("models/gemini-live-1"))
     self.assertTrue(session_config.uses_thinker_talker("models/gemini-live-1", "low"))
     self.assertFalse(session_config.uses_thinker_talker("models/gemini-live-1", "minimal"))
     self.assertFalse(session_config.supports_blocking_tools_for("models/gemini-live-1", "low"))

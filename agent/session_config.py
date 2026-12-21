@@ -139,13 +139,15 @@ KNOWN_MODELS: dict[str, ModelSpec] = {
     #   supports BLOCKING + NON_BLOCKING tools and response scheduling).
     # Gemini Live 1 (GA): unified BidiGenerateContent Live API model replacing
     # gemini-4-live.
-    # - thinking_level "none" / "minimal": fast Talker-only mode (supports
-    #   BLOCKING tools and response scheduling).
-    # - thinking_level "low" / "medium" / "high": deeper Thinker-Talker mode;
-    #   requires NON_BLOCKING tools and omits response scheduling.
+    # - thinking_level "none" / "minimal" (default): fast Talker-only mode
+    #   (~0.7s first tool call, supports BLOCKING tools and response scheduling;
+    #   recommended for interactive robot pick-and-place).
+    # - thinking_level "low" / "medium" / "high": deeper Thinker-Talker mode
+    #   (6K-8K thought tokens/step, requires NON_BLOCKING tools and omits
+    #   response scheduling).
     "gemini-live-1": ModelSpec(
         name="gemini-live-1",
-        thinking_level="low",
+        thinking_level="minimal",
         supports_thinking=True,
         supports_blocking_tools=True,
         supported_thinking_levels=("none", "minimal", "low", "medium", "high"),
